@@ -1,5 +1,10 @@
 # bench/levelup — can C match what Rust gave for free?
 
+> **Outcome (2026-10-06): yes, and Diavolo is being written in C.** This file
+> is the record of the study. Its Rust peers (`*/rust/`, and accbench's Rust
+> implementation) were removed after the decision; they are in the history up
+> to commit 9809187. The C programs here still build and run.
+
 On the access benchmark Rust tied C on wall time
 ([`../access`](../access/README.md)), but three things came built in on the
 Rust side:
@@ -229,15 +234,15 @@ taskset -c 2 build/sortbench-gcc PLANS...
 taskset -c 0-11 build/parhash 1024 7
 ```
 
-Each directory's `rust/` is a standalone Cargo package with the Rust peer.
-Build it with `cargo build --release --offline`, and use `--profile small` for
-Rust's smallest build. `b3tree/rust` also has `--features lean` (no AVX-512 or
-SSE2 kernels).
+Each directory had a `rust/` with the Rust peer, a standalone Cargo package
+(removed 2026-10-06). It was built with `cargo build --release --offline`,
+with `--profile small` for Rust's smallest build; `b3tree/rust` also had
+`--features lean` (no AVX-512 or SSE2 kernels).
 
 ## In accbench (2026-09-29)
 
-All three are now inside [`../access`](../access/README.md#hashing) in both
-languages:
+All three went into [`../access`](../access/README.md#hashing) in both
+languages (the Rust side has since been removed):
 
 - **Hashing:** every `--hash` digest is BLAKE3 of the file, built from subtree
   CVs in any arrival order.

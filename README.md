@@ -1,6 +1,6 @@
 # Diavolo
 
-A backup tool for Linux: a reimagining of UNIX `dump`, not a port, written in Rust.
+A backup tool for Linux: a reimagining of UNIX `dump`, not a port, written in C.
 
 > **UNSTABLE.** The archive format is not frozen until v0.1.0. Archives written
 > before then may become unreadable by later builds. Any reader built from this
@@ -45,7 +45,7 @@ These five, and nothing else until they ship:
 The format is specified first, and the specification is mechanical:
 
 - `docs/spec/format.yaml` is the single authoritative input.
-- `cargo xtask codegen` generates:
+- A generator turns it into:
   - the byte-layout constants,
   - the error taxonomy,
   - the rendered documentation in `docs/generated/`,
@@ -57,6 +57,14 @@ The format is specified first, and the specification is mechanical:
 - CI regenerates everything and fails on any diff.
 
 Design notes, including the options that were rejected, are in `docs/design/`.
+
+**Status.** The project began in Rust and moved to C on 2026-10-06, after
+measuring both (`bench/access`, `bench/levelup`): speed tied, the C binary was
+far smaller, and a C build needs no multi-gigabyte build cache, so it can be
+built on small and old machines. The Rust generator (`cargo xtask codegen`)
+went with the Rust code and has not yet been rewritten. Until it is,
+`docs/generated/` is its last output, the design notes still name it, and
+there is no CI.
 
 ## Licence
 

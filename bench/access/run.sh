@@ -1,9 +1,9 @@
 #!/bin/sh
 # accbench harness: builds the test filesystems, proves every method and
-# language reads identical bytes, then times them. Needs root (losetup,
+# build reads identical bytes, then times them. Needs root (losetup,
 # mount, drop_caches, open_by_handle_at, bulkstat, perf counters).
 #
-# Build first AS YOURSELF (cargo needs your ~/.cargo):  make -C bench/access
+# Build first, as yourself:   make -C bench/access
 # Then:                        doas bench/access/run.sh all
 # Quick smoke test (minutes):  doas env SCALE=0.02 REPS=1 REAL_SRC=/usr/share/terminfo bench/access/run.sh all
 #   (SCALE does not shrink the real set; REAL_SRC does.)
@@ -29,7 +29,7 @@ THREADS=${THREADS:-1}                       # --threads for hashing runs (verify
 CPUS=${CPUS:-0-$(($(nproc) - 1))}           # where THREADS > 1 runs are pinned
 FORCE=${FORCE:-0}
 METHODS=${METHODS:-}
-IMPLS="$HERE/c/build/accbench-gcc $HERE/c/build/accbench-clang $HERE/rust/target/release/accbench"
+IMPLS="$HERE/c/build/accbench-gcc $HERE/c/build/accbench-clang"
 MNT=$W/mnt
 LOOP=
 
@@ -48,7 +48,7 @@ pin_for() { if [ "$THREADS" -gt 1 ] && [ -n "$1" ]; then echo "$CPUS"; else echo
 # Stamps written by verify carry the hash scheme, so a stamp from before the
 # switch to BLAKE3 (2026-09-29) can't let an unverified image be timed.
 HASH_TAG=hash=blake3
-impl_name() { case $1 in *accbench-gcc) echo c-gcc ;; *accbench-clang) echo c-clang ;; *) echo rust ;; esac; }
+impl_name() { case $1 in *accbench-gcc) echo c-gcc ;; *) echo c-clang ;; esac; }
 
 detach() {
 	if mountpoint -q "$MNT" 2>/dev/null; then umount "$MNT"; fi
@@ -255,7 +255,6 @@ write_env() {
 		echo "governor: $(cat /sys/devices/system/cpu/cpu$CPU/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
 		echo "gcc: $(gcc --version | head -1)"
 		echo "clang: $(clang --version | head -1)"
-		echo "rustc: $(rustc --version 2>/dev/null || echo 'not in root PATH')"
 		echo "e2fsprogs: $(mke2fs -V 2>&1 | head -1)"
 		echo "xfsprogs: $(mkfs.xfs -V)"
 		echo "repo: $(repo_id)"

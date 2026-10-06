@@ -1,14 +1,16 @@
-# accbench — storage access methods, and Rust vs C
+# accbench — storage access methods
 
 A standalone benchmark, deliberately outside the Diavolo workspace and spec. It
-answers two questions with measurements instead of inference:
+answers one question with measurements instead of inference: **which access
+method reads a filesystem fastest, and where does the time go?** It is written
+in C and built with both gcc and clang.
 
-1. **Which access method reads a filesystem fastest, and where does the time go?**
-2. **Does the implementation language matter?** Every method is written twice,
-   in C (built with both gcc and clang) and in Rust. The two versions are
-   line-for-line peers: the same syscalls, the same 1 MiB buffer, the same hash
-   and the same output format. Each uses its own language's tools for the
-   hash, the sort and the threads (see "Hashing" below).
+Until 2026-10-06 it also asked whether the implementation language matters:
+every method had a line-for-line Rust peer. Wall time tied on every regime and
+method (ratios 0.99–1.02, inside the 1–3 % spread), the Rust binary was 513 KB
+stripped against 76 KB, and Diavolo is being written in C. The Rust peer was
+then removed; it is in the history up to commit 9809187, and
+[`../levelup`](../levelup/README.md) keeps the measurements.
 
 ## The three access methods
 
@@ -26,7 +28,7 @@ order. Its digest doesn't care: see "Hashing". Until 2026-09-29 the hash had to
 see bytes in order, so `rawsort` held early pieces in memory, up to 1.98 GiB on
 `huge-aged`; it now holds none.
 
-`e2fs` and `raw` share the transfer code in each language. The only difference
+`e2fs` and `raw` share the transfer code. The only difference
 between them is who parses the metadata: the library, or our own code.
 
 `handle` on ext4 is an **approximation** of method 2. ext4 has no bulkstat, so
@@ -52,13 +54,13 @@ order it reads them.
 - Arrival order doesn't matter, and nothing is ever held back. This is
   advisor report P1.1, proven in `../levelup/b3tree`.
 
-**What each language uses:**
+**What it is built from:**
 
-| | C | Rust |
-|---|---|---|
-| subtree CVs and merge | `../levelup/b3tree` (our tree layer, upstream asm kernels) | `blake3::hazmat` |
-| sorts (`rawsort` plan, `handle` inode order, per-file subtrees) | `../levelup/sort/radix.h` | a copy of the same radix sort (`sort_unstable_by_key` for per-file subtrees) |
-| `--threads N` | `../levelup/pool` | `rust/src/pool.rs`, a port of it (rayon measured up to 6 % slower: see `../levelup/README.md`) |
+| | |
+|---|---|
+| subtree CVs and merge | `../levelup/b3tree` (our tree layer, upstream asm kernels) |
+| sorts (`rawsort` plan, `handle` inode order, per-file subtrees) | `../levelup/sort/radix.h` |
+| `--threads N` | `../levelup/pool` |
 
 **With `--threads N` (default 1):**
 
@@ -67,7 +69,7 @@ order it reads them.
   they completed are merged.
 - Reading itself stays on one thread, and each method's read pattern is
   unchanged.
-- In both languages the reading thread is one of the N threads.
+- The reading thread is one of the N threads.
 
 Hashing time counts as `read_ns`, as before.
 
@@ -83,7 +85,7 @@ Hashing time counts as `read_ns`, as before.
 
 ## The correctness gate
 
-Before anything is timed, every method × implementation on every image writes
+Before anything is timed, every method × build on every image writes
 a digest file: `inode size blake3` per regular file (64 hex digits), plus
 counts of files, names and bytes. All of them must be **byte-identical**, and must have found at least
 one file. An image that fails is excluded from timing.
@@ -141,17 +143,17 @@ placed them.
 
 | Regime | What it isolates |
 |---|---|
-| `cold` | `drop_caches` before every run: the device and the method. Expect languages to tie here |
+| `cold` | `drop_caches` before every run: the device and the method. Expect compilers to tie here |
 | `warm` | everything already cached: syscall and CPU cost of each method |
-| `warm-hash` | as warm, plus hashing every byte: CPU-bound, where compiler and language codegen show up |
+| `warm-hash` | as warm, plus hashing every byte: CPU-bound, where compiler codegen shows up |
 
-Within each repetition, every implementation × method pair runs once, in a
+Within each repetition, every build × method pair runs once, in a
 freshly shuffled order, so slow drift can't systematically favour one of them.
 
 ## Running it
 
 ```sh
-make -C bench/access                          # as yourself (cargo uses your ~/.cargo)
+make -C bench/access                          # as yourself
 doas env SCALE=0.02 REPS=1 REAL_SRC=/usr/share/terminfo bench/access/run.sh all   # smoke test
                                               # (SCALE does not shrink the real set; REAL_SRC does)
 doas bench/access/run.sh all                  # the real run
@@ -170,7 +172,7 @@ smoke run's small images can't end up inside a full run's results. The steps are
 `verify`, `bench` and `trace`, and `all` runs all four; `clean` deletes the
 images but keeps the results.
 
-The C build also reads `ACCBENCH_PLAN_DUMP=FILE`: `rawsort` then writes its
+`accbench` also reads `ACCBENCH_PLAN_DUMP=FILE`: `rawsort` then writes its
 unsorted read plan (`piece_t[]`, 24 bytes per piece) to `FILE` and exits without
 reading any data. `../levelup/sort` uses the dumps. The images are world-readable,
 so this runs as yourself: `ACCBENCH_PLAN_DUMP=x.plan c/build/accbench-gcc rawsort IMAGE`.
@@ -205,14 +207,15 @@ so this runs as yourself: `ACCBENCH_PLAN_DUMP=x.plan c/build/accbench-gcc rawsor
   non-cryptographic 64-bit fingerprint, so `*-hash` timings from earlier runs
   aren't comparable with later ones. Verify stamps now carry `hash=blake3`, and
   `bench` skips images whose stamp lacks it, so run `verify` (or `all`) once.
+- **Runs from before 2026-10-06 have Rust rows.** `report.py` no longer shows
+  them; the one at commit 9809187 does:
+  `git show 9809187:bench/access/report.py > old-report.py`.
 
 ## Layout
 
 ```
-c/accbench.c          C implementation (make builds accbench-gcc, accbench-clang; accbench-tsan on request)
-../levelup/           b3tree, radix.h and pool, compiled into the C build
-rust/src/*.rs         Rust implementation (standalone Cargo package, own [workspace])
-rust/src/sys/*.rs     bindgen output for libext2fs and XFS; regenerate with rust/gen-bindings.sh
+c/accbench.c          the benchmark (make builds accbench-gcc, accbench-clang; accbench-tsan on request)
+../levelup/           b3tree, radix.h and pool, compiled into it
 gen/mkset.py          file-set generator
 gen/layout.py         FIEMAP layout measure (fragmentation, inode-order disorder)
 run.sh                root harness

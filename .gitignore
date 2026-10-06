@@ -1,7 +1,5 @@
-/target/
-# Generated sources and docs are COMMITTED on purpose: CI regenerates them and
-# fails on any diff. Do not add crates/*/src/generated/, docs/generated/ or
-# corpus/ here.
+# Generated docs are COMMITTED on purpose, to be checked against a fresh
+# generation. Do not add docs/generated/ or corpus/ here.
 /private/
 
 # Claude Code agent definitions: local setup, not project source (as in accudisc).

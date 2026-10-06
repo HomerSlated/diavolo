@@ -1,12 +1,8 @@
 /*
- * accbench — storage access-method benchmark, C implementation.
+ * accbench — storage access-method benchmark.
  *
  * Reads every regular file on one filesystem by one access method and reports
- * how long it spent finding the data versus reading it. The Rust program in
- * ../rust is a line-for-line peer: same methods, same syscalls, same buffer
- * size, same hash, same output; the Rust side uses its own BLAKE3, sort and
- * thread pool (blake3::hazmat, and ports of the radix sort and the pool).
- * See ../README.md.
+ * how long it spent finding the data versus reading it. See ../README.md.
  *
  *   accbench vfs      MOUNTPOINT   method 1: lstat + open + read by path
  *   accbench handle   MOUNTPOINT   method 2: walk, name_to_handle_at, inode order, open_by_handle_at
@@ -173,8 +169,7 @@ static int iset_add(iset *s, uint64_t ino)
  *
  * With --threads N > 1, reads land in an arena of 2N MiB instead of g_buf;
  * when it fills, the pool hashes all its subtrees at once, then the files
- * they completed are merged. The Rust peer does the same with a port of the
- * pool.
+ * they completed are merged.
  */
 
 typedef struct {

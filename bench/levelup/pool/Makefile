@@ -5,7 +5,7 @@ CC     = gcc
 CFLAGS = -O3 -march=native -std=gnu11 -Wall -Wextra -Werror -pthread
 B3     = ../b3tree/build/b3tree-asm.o ../b3tree/build/kern-asm.o
 
-all: build/parhash build/parhash-tsan rust/target/release/parhash
+all: build/parhash build/parhash-tsan
 
 $(B3):
 	$(MAKE) -C ../b3tree $(B3:../b3tree/%=%)
@@ -18,10 +18,7 @@ build/parhash-tsan: parhash.c pool.c pool.h $(B3)
 	@mkdir -p build
 	$(CC) $(CFLAGS:-O3=-O1) -g -fsanitize=thread -o $@ parhash.c pool.c $(B3)
 
-rust/target/release/parhash: rust/Cargo.toml rust/src/main.rs
-	cd rust && cargo build --release --offline
-
 clean:
-	rm -rf build rust/target
+	rm -rf build
 
 .PHONY: all clean

@@ -15,7 +15,7 @@ import sys
 from collections import defaultdict
 
 REF = "c-gcc"
-IMPLS = ["c-gcc", "c-clang", "rust"]
+IMPLS = ["c-gcc", "c-clang"]
 METHOD_ORDER = ["vfs", "handle", "bulkstat", "e2fs", "raw", "rawsort"]
 
 
@@ -99,16 +99,16 @@ def main():
                 p(f"| {s} | " + " | ".join(cells) + " |")
             p("")
 
-    # 2. languages
-    p("## 2. Rust vs C (ratio to c-gcc; below 1.00 is faster)\n")
+    # 2. compilers
+    p("## 2. clang vs gcc (ratio to c-gcc; below 1.00 is faster)\n")
     p("Geometric mean over all sets. *wall* is total time; *cyc u* and *ins u* are user-space CPU cycles and "
       "instructions retired (perf), which isolate the programs' own code from the kernel and the device. "
       "*spread* is the median (max-min)/median across repetitions of the reference: ratios smaller than it are noise.\n")
     for fs in fss:
         methods = order({k[4] for k in g if k[0] == fs})
         p(f"### {fs}\n")
-        p("| regime | method | spread | c-clang wall | rust wall | c-clang cyc u | rust cyc u | c-clang ins u | rust ins u |")
-        p("|---|---|---|---|---|---|---|---|---|")
+        p("| regime | method | spread | wall | cyc u | ins u |")
+        p("|---|---|---|---|---|---|")
         for regime in regimes:
             for m in methods:
                 sets = sorted({k[1] for k in g if k[0] == fs and k[2] == regime and k[4] == m})
@@ -119,7 +119,7 @@ def main():
                 for s in sets:
                     ref = g.get((fs, s, regime, REF, m), [])
                     spreads.append(spread(ref, "total_ns"))
-                    for impl in ("c-clang", "rust"):
+                    for impl in ("c-clang",):
                         rows = g.get((fs, s, regime, impl, m), [])
                         for f in ("total_ns", "cycles_u", "instr_u"):
                             a, b = med(rows, f), med(ref, f)
@@ -127,9 +127,8 @@ def main():
                                 ratios[(impl, f)].append(a / b)
                 sp = statistics.median([x for x in spreads if not math.isnan(x)] or [math.nan])
                 cell = lambda i, f: f"{geomean(ratios[(i, f)]):.2f}" if ratios[(i, f)] else "-"
-                p(f"| {regime} | {m} | {sp:.0%} | {cell('c-clang', 'total_ns')} | {cell('rust', 'total_ns')} | "
-                  f"{cell('c-clang', 'cycles_u')} | {cell('rust', 'cycles_u')} | "
-                  f"{cell('c-clang', 'instr_u')} | {cell('rust', 'instr_u')} |")
+                p(f"| {regime} | {m} | {sp:.0%} | {cell('c-clang', 'total_ns')} | "
+                  f"{cell('c-clang', 'cycles_u')} | {cell('c-clang', 'instr_u')} |")
         p("")
 
     # 3. syscalls
