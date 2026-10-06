@@ -21,12 +21,32 @@ then removed; it is in the history up to commit 9809187, and
 | 2 | Kernel-cooperative | `bulkstat` | `XFS_IOC_BULKSTAT`, inode order, no walk | `open_by_handle_at` | xfsdump |
 | 3 | Raw parse | `e2fs` | libext2fs inode scan + `dir_iterate` | own `pread` on the device | dump |
 | 3 | Raw parse | `raw` | hand-written ext4 reader (superblock, group descriptors, inode tables, extent trees, directory blocks) | own `pread` on the device, file by file in inode order | |
-| 3 | Raw parse | `rawsort` | the same reader as `raw` | every extent of every file sorted by disk address; physically adjacent pieces are merged into one `pread` even across files | a candidate for Diavolo's read path |
+| 3 | Raw parse | `rawsort` | the same reader as `raw` | every extent of every file sorted by disk address; physically adjacent pieces are merged into one read even across files | a candidate for Diavolo's read path |
 
 `rawsort` reads in disk order, so a fragmented file's pieces arrive out of
 order. Its digest doesn't care: see "Hashing". Until 2026-09-29 the hash had to
 see bytes in order, so `rawsort` held early pieces in memory, up to 1.98 GiB on
 `huge-aged`; it now holds none.
+
+A merged read covers whole blocks, but a file rarely ends on a block boundary.
+When hashing, `rawsort` therefore reads with `preadv`: each piece's file bytes
+go to the hash buffer and the rest of its last block goes to a scratch buffer
+that is never read back. With one plain `pread`, the 100,000 files of `tiny`
+(0–4 KiB each) put 425 MiB through the hash buffer to deliver 195 MiB. That
+cancelled the saving from two thirds fewer syscalls, and with `--threads 12`
+left `rawsort` slower than `raw` in `warm-hash` (the 24 MiB arena is larger
+than the CPU's cache). Measured 2026-10-06, `warm-hash`, 12 threads, medians:
+
+| set | `rawsort`, one `pread` | `rawsort`, `preadv` | `raw` |
+|---|---|---|---|
+| `tiny-aged` | 157 ms | 146 ms | 138 ms |
+| `tiny-fresh` | 116 ms | 102 ms | 110 ms |
+
+On `tiny-aged` the rest of the gap is not the read. Most likely it is cache
+misses on per-file bookkeeping, since disk order visits the files in random
+order: `tiny-fresh` runs the same code without the gap. The misses were not
+counted. The cold and warm regimes don't hash, so they still use one `pread`. `small`,
+`real` and `huge` did not change, and nor did one thread.
 
 `e2fs` and `raw` share the transfer code. The only difference
 between them is who parses the metadata: the library, or our own code.
@@ -207,6 +227,8 @@ so this runs as yourself: `ACCBENCH_PLAN_DUMP=x.plan c/build/accbench-gcc rawsor
   non-cryptographic 64-bit fingerprint, so `*-hash` timings from earlier runs
   aren't comparable with later ones. Verify stamps now carry `hash=blake3`, and
   `bench` skips images whose stamp lacks it, so run `verify` (or `all`) once.
+- **`rawsort` reads with `preadv` when hashing since 2026-10-06**, so its
+  `warm-hash` timings from earlier runs aren't comparable with later ones.
 - **Runs from before 2026-10-06 have Rust rows.** `report.py` no longer shows
   them; the one at commit 9809187 does:
   `git show 9809187:bench/access/report.py > old-report.py`.

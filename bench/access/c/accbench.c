@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -742,6 +744,33 @@ static void pread_full(int fd, void *buf, size_t n, uint64_t off)
 	}
 }
 
+/* As pread_full, into several buffers; iov is consumed. */
+static void preadv_full(int fd, struct iovec *iov, int cnt, uint64_t off)
+{
+	while (cnt) {
+		ssize_t r = preadv(fd, iov, cnt, (off_t)off);
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			die("preadv at %" PRIu64, off);
+		}
+		if (r == 0) {
+			errno = 0;
+			die("unexpected end of device at %" PRIu64, off);
+		}
+		off += (uint64_t)r;
+		while (cnt && (size_t)r >= iov->iov_len) {
+			r -= (ssize_t)iov->iov_len;
+			iov++;
+			cnt--;
+		}
+		if (cnt) {
+			iov->iov_base = (uint8_t *)iov->iov_base + r;
+			iov->iov_len -= (size_t)r;
+		}
+	}
+}
+
 /* Bytes of a file that live in initialised extents inside EOF: what reading it delivers. */
 static uint64_t data_bytes(uint32_t bs, const fent *f)
 {
@@ -1050,6 +1079,19 @@ typedef struct {
 #define PBLK(x) ((x).pblk)
 RADIX_DEFINE(sort_pieces, piece_t, PBLK)
 
+#define RUN_MAX (IOV_MAX / 2)	/* pieces in one read: each takes up to two iovecs */
+
+static uint8_t g_slack[BUFSZ];	/* where block tails past EOF are read to; never read back */
+
+/* The bytes of its file that a piece holds, and where in the file they start. */
+static uint64_t piece_bytes(uint32_t bs, const piece_t *p, uint64_t *lstart)
+{
+	const fent *f = &g_fl[p->file];
+	uint64_t n = (uint64_t)p->nblk * bs;
+	*lstart = (g_ex[p->ext].lblk + p->off) * bs;
+	return n < f->size - *lstart ? n : f->size - *lstart;	/* the file may end inside the piece */
+}
+
 static void m_rawsort(const char *dev)
 {
 	uint32_t bs;
@@ -1092,28 +1134,49 @@ static void m_rawsort(const char *dev)
 	}
 
 	/*
-	 * read: one pread per run of physically adjacent pieces, whichever files
+	 * read: one read per run of physically adjacent pieces, whichever files
 	 * they belong to. Each piece goes to its file's hash as it arrives: no
 	 * piece waits for another, whatever order the disk gives them in.
+	 *
+	 * When hashing, the read is a preadv that puts each piece's file bytes
+	 * in the buffer and the rest of its last block in g_slack, so the buffer
+	 * holds only what will be hashed. With files smaller than a block that
+	 * halves what passes through the arena, which is larger than the cache.
+	 * The tail of the run's last block is not read at all.
 	 */
+	static struct iovec iov[2 * RUN_MAX];
 	for (size_t i = 0; i < np;) {
-		uint64_t start = pc[i].pblk, nb = pc[i].nblk;
+		uint64_t start = pc[i].pblk, nb = pc[i].nblk, lstart;
 		size_t j = i + 1;
-		while (j < np && pc[j].pblk == start + nb && nb + pc[j].nblk <= maxblk)
+		while (j < np && (!g_hash || j - i < RUN_MAX) && pc[j].pblk == start + nb && nb + pc[j].nblk <= maxblk)
 			nb += pc[j++].nblk;
 		uint64_t t0 = now_ns();
-		uint8_t *buf = hb_buf(nb * bs);
-		pread_full(fd, buf, nb * bs, start * bs);
 		if (g_hash) {
+			size_t want = 0, o = 0;
+			int cnt = 0;
+			for (size_t k = i; k < j; k++)
+				want += (piece_bytes(bs, &pc[k], &lstart) + 63) & ~(uint64_t)63;
+			uint8_t *buf = hb_buf(want);	/* want <= nb * bs: a block is a multiple of 64 */
 			for (size_t k = i; k < j; k++) {
-				const fent *f = &g_fl[pc[k].file];
-				uint64_t lstart = (g_ex[pc[k].ext].lblk + pc[k].off) * bs;
-				uint64_t n = (uint64_t)pc[k].nblk * bs;
-				if (n > f->size - lstart)
-					n = f->size - lstart;	/* the file ends inside this piece */
-				deliver(pc[k].file, lstart, buf + (pc[k].pblk - start) * bs, n);
+				uint64_t n = piece_bytes(bs, &pc[k], &lstart), span = (uint64_t)pc[k].nblk * bs;
+				size_t dn = (n + 63) & ~(size_t)63;	/* every piece starts cache-line aligned */
+				if (k + 1 == j)
+					span = dn = n;
+				iov[cnt++] = (struct iovec){ buf + o, dn };
+				if (span > dn)
+					iov[cnt++] = (struct iovec){ g_slack, span - dn };
+				o += dn;
 			}
-			hb_used(nb * bs);
+			preadv_full(fd, iov, cnt, start * bs);
+			o = 0;
+			for (size_t k = i; k < j; k++) {
+				uint64_t n = piece_bytes(bs, &pc[k], &lstart);
+				deliver(pc[k].file, lstart, buf + o, n);
+				o += (n + 63) & ~(size_t)63;
+			}
+			hb_used(want);
+		} else {
+			pread_full(fd, g_buf, nb * bs, start * bs);
 		}
 		g_read_ns += now_ns() - t0;
 		i = j;
