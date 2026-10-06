@@ -229,6 +229,23 @@ bench_one() {
 	detach
 }
 
+# As root, git refuses a repository owned by another user unless told it is
+# safe; a git failure is reported as unknown, never as a dirty tree.
+repo_git() {
+	git -c 'safe.directory=*' -C "$HERE" "$@" 2>/dev/null
+}
+
+repo_id() {
+	id=$(repo_git rev-parse --short HEAD) || { echo unknown; return; }
+	rc=0
+	repo_git diff --quiet HEAD || rc=$?
+	case $rc in
+	0) echo "$id" ;;
+	1) echo "$id (dirty)" ;;
+	*) echo "$id (state unknown)" ;;
+	esac
+}
+
 write_env() {
 	{
 		echo "date: $(date -Is)"
@@ -241,7 +258,7 @@ write_env() {
 		echo "rustc: $(rustc --version 2>/dev/null || echo 'not in root PATH')"
 		echo "e2fsprogs: $(mke2fs -V 2>&1 | head -1)"
 		echo "xfsprogs: $(mkfs.xfs -V)"
-		echo "repo: $(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)$(git -C "$HERE" diff --quiet 2>/dev/null || echo ' (dirty)')"
+		echo "repo: $(repo_id)"
 		echo "images on: $(df -h "$W/img" | tail -1)"
 		echo "backing device rotational: $(lsblk -no ROTA "$(df --output=source "$W/img" | tail -1)" 2>/dev/null | head -1)"
 		echo "scale=$SCALE reps=$REPS regimes=$REGIMES methods=${METHODS:-all} threads=$THREADS"
