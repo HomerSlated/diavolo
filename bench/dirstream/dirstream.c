@@ -9,10 +9,12 @@
  *
  * plan   list DIR, then open every file in inode order to get its size and its
  *        place on disk (FIEMAP). Cut the files into pieces, sort those by disk
- *        address, and give each its place in the stream. That fixes the whole
- *        output before a byte of data is read.
+ *        address, and pack them into blocks. That fixes the whole stream
+ *        before a byte of data is read.
  * copy   reader threads take the pieces in order and pread each one straight
- *        into its place in a ring of blocks. With -z, a pool of compressors
+ *        into its place in a ring of blocks. With -H, the reader also hashes
+ *        it, and whoever hashes a file's last piece finishes that file's
+ *        BLAKE3. With -z, a pool of compressors
  *        turns each full block into one zstd frame. One writer writes the
  *        blocks, or the frames, in order. The ring bounds memory, and stalls
  *        whichever side is ahead.
@@ -40,10 +42,12 @@
 #include <unistd.h>
 #include <zstd.h>
 
+#include "../levelup/b3tree/b3tree.h"
 #include "../levelup/sort/radix.h"
 
 #define PIECE	((uint64_t)1 << 20)	/* most bytes in one read */
 #define ALIGN	4096u			/* O_DIRECT: buffers, offsets and lengths */
+#define CUT	4096u			/* files are only cut at multiples of this: whole BLAKE3 chunks */
 
 typedef struct {
 	uint64_t ino, size;
@@ -53,10 +57,10 @@ typedef struct {
 
 typedef struct {
 	uint64_t phys;		/* disk address: only ever used to sort */
-	uint64_t foff;		/* where in the file */
-	uint64_t soff;		/* where in the stream */
-	uint32_t len;
+	uint64_t foff;		/* where in the file: a multiple of CUT */
+	uint32_t len;		/* ends at a multiple of CUT, or at the end of the file */
 	uint32_t file;
+	uint32_t block, boff;	/* where in the stream: which block, and where in it */
 } piece_t;
 
 typedef struct { piece_t *p; size_t n, cap; } vec_t;
@@ -81,6 +85,8 @@ static size_t g_nfiles, g_capfiles;
 static piece_t *g_pc;
 static size_t g_npc;
 static uint64_t g_total;
+static size_t g_nblocks;
+static uint32_t *g_len;			/* bytes in each block: at most g_block */
 static atomic_uint g_errors, g_nomap;
 
 /* ---- failure: a half-written stream is no use, so remove it ---- */
@@ -88,9 +94,13 @@ static atomic_uint g_errors, g_nomap;
 static const char *g_out;
 static char **g_parts;			/* names of the output files made so far */
 static atomic_size_t g_nparts;
+static const char *_Atomic g_side[2];	/* the -M and -H files, once made */
 
 static void remove_parts(void)		/* also called from a signal handler */
 {
+	for (int i = 0; i < 2; i++)
+		if (g_side[i])
+			unlink(g_side[i]);
 	for (size_t i = 0; i < atomic_load(&g_nparts); i++)
 		unlink(g_parts[i]);
 }
@@ -199,7 +209,9 @@ static int open_file(const file_t *f)
 static void add_range(vec_t *v, uint32_t file, uint64_t from, uint64_t to, uint64_t phys, int mapped)
 {
 	while (from < to) {
-		uint64_t n = to - from < PIECE ? to - from : PIECE;
+		uint64_t n = PIECE - from % PIECE;	/* cut where BLAKE3's tree does */
+		if (n > to - from)
+			n = to - from;
 		if (v->n == v->cap)
 			v->p = xrealloc(v->p, (v->cap = v->cap ? v->cap * 2 : 1024) * sizeof *v->p);
 		v->p[v->n++] = (piece_t){ .phys = phys, .foff = from, .len = (uint32_t)n, .file = file };
@@ -236,8 +248,9 @@ static void plan_file(vec_t *v, uint32_t file, int fd)
 		for (uint32_t i = 0; i < u.m.fm_mapped_extents; i++) {
 			const struct fiemap_extent *e = &u.m.fm_extents[i];
 			uint64_t a = e->fe_logical, b = a + e->fe_length, p = e->fe_physical;
-			if (b > size)
-				b = size;
+			p -= a % CUT;
+			a -= a % CUT;
+			b = b < size ? b - b % CUT : size;
 			if (a < pos) {			/* starts before what is still to do */
 				p += pos - a;
 				a = pos;
@@ -299,21 +312,33 @@ static void plan(void)
 	sort_pieces(all, n, tmp);
 	free(tmp);
 
-	/* Lay the pieces end to end, cut wherever a block ends. */
+	/* Pack the pieces into blocks. A block that cannot be filled at a CUT ends short. */
 	for (size_t i = 0; i < n; i++)
 		g_total += all[i].len;
-	g_pc = xrealloc(NULL, (n + g_total / g_block + 1) * sizeof *g_pc);
-	uint64_t s = 0;
+	size_t cap = n + g_total / (g_block / 2) + 1, capb = 0;
+	g_pc = xrealloc(NULL, cap * sizeof *g_pc);
+	size_t fill = g_block;	/* of the last block; none yet */
 	for (size_t i = 0; i < n; i++) {
 		piece_t p = all[i];
 		while (p.len) {
-			uint64_t room = g_block - s % g_block;
+			uint64_t room = g_block - fill;
 			piece_t q = p;
-			q.soff = s;
 			if (q.len > room)
-				q.len = (uint32_t)room;
+				q.len = (uint32_t)((p.foff + room) / CUT * CUT > p.foff ? (p.foff + room) / CUT * CUT - p.foff : 0);
+			if (!q.len) {
+				if (g_nblocks == capb)
+					g_len = xrealloc(g_len, (capb = capb ? capb * 2 : 1024) * sizeof *g_len);
+				g_len[g_nblocks++] = 0;
+				fill = 0;
+				continue;
+			}
+			q.block = (uint32_t)(g_nblocks - 1);
+			q.boff = (uint32_t)fill;
+			if (g_npc == cap)
+				g_pc = xrealloc(g_pc, (cap *= 2) * sizeof *g_pc);
 			g_pc[g_npc++] = q;
-			s += q.len;
+			fill += q.len;
+			g_len[g_nblocks - 1] = (uint32_t)fill;
 			p.foff += q.len;
 			p.len -= q.len;
 		}
@@ -321,10 +346,133 @@ static void plan(void)
 	free(all);
 }
 
+/* ---- BLAKE3, one digest per file, from pieces in any order ---- */
+
+/*
+ * A piece is cut into runs: whole subtrees of its file's BLAKE3 tree. Their
+ * chaining values need only their bytes and their offset, so each piece is
+ * hashed as it arrives, and the tree above them once the file is complete.
+ */
+typedef struct {
+	uint64_t off, len;
+	uint8_t cv[B3_OUT];
+} run_t;
+
+typedef struct {
+	run_t *run;			/* room for exactly the runs this file will have */
+	atomic_uint nrun;
+	atomic_int bad;			/* not read in full, so there is no digest to give */
+	atomic_ullong left;		/* bytes not hashed yet */
+	uint8_t digest[B3_OUT];
+} hash_t;
+
+static int g_hash;
+static hash_t *g_hashes;		/* one per file, as g_files */
+static atomic_ullong g_hashns;
+
+#define OFF(x) ((x).off)
+RADIX_DEFINE(sort_runs, run_t, OFF)
+
+/* The length of the run at a, in a piece ending at b. */
+static uint64_t run_len(uint64_t a, uint64_t b)
+{
+	uint64_t n = PIECE;
+	while (n > B3_CHUNK && (a % n || a + n > b))
+		n >>= 1;
+	return n < b - a ? n : b - a;		/* a file's last chunk may be short */
+}
+
+static int whole(const piece_t *p)
+{
+	return p->len == g_files[p->file].size;
+}
+
+static void hash_plan(void)
+{
+	size_t total = 0;
+	run_t *runs;
+	if (!(g_hashes = calloc(g_nfiles + 1, sizeof *g_hashes)))
+		die("out of memory");
+	for (size_t i = 0; i < g_nfiles; i++) {
+		atomic_init(&g_hashes[i].left, g_files[i].size);
+		if (!g_files[i].size)
+			b3_hash((const uint8_t *)"", 0, g_hashes[i].digest);
+	}
+	for (int pass = 0; pass < 2; pass++) {	/* count, then hand out room in the order of the stream */
+		runs = pass ? xrealloc(NULL, total * sizeof *runs) : NULL;
+		for (size_t i = 0; i < g_npc; i++) {
+			const piece_t *p = &g_pc[i];
+			hash_t *h = &g_hashes[p->file];
+			if (whole(p))
+				continue;
+			if (pass) {
+				if (!h->run) {
+					h->run = runs;
+					runs += atomic_load(&h->nrun);
+					atomic_store(&h->nrun, 0);
+				}
+				continue;
+			}
+			for (uint64_t a = p->foff, b = a + p->len; a < b; a += run_len(a, b)) {
+				atomic_fetch_add(&h->nrun, 1);
+				total++;
+			}
+		}
+	}
+}
+
+/* The chaining value of [off, off + len), from the n runs that make it up. */
+static void subtree(const run_t *r, size_t n, uint64_t off, uint64_t len, uint8_t cv[B3_OUT], int root)
+{
+	if (n == 1 && !root) {
+		memcpy(cv, r->cv, B3_OUT);
+		return;
+	}
+	uint64_t mid = b3_left_len(len);
+	size_t lo = 0, hi = n;
+	while (lo < hi) {			/* the first run of the right half */
+		size_t m = (lo + hi) / 2;
+		if (r[m].off < off + mid)
+			lo = m + 1;
+		else
+			hi = m;
+	}
+	uint8_t a[B3_OUT], b[B3_OUT];
+	subtree(r, lo, off, mid, a, 0);
+	subtree(r + lo, n - lo, off + mid, len - mid, b, 0);
+	(root ? b3_root_parent : b3_parent)(a, b, cv);
+}
+
+/* Hash a piece from where it lies in the stream: exactly what will be written. */
+static void hash_piece(const piece_t *p, const uint8_t *data)
+{
+	hash_t *h = &g_hashes[p->file];
+	uint64_t t0 = now_ns();
+	if (whole(p)) {
+		b3_hash(data, p->len, h->digest);
+	} else {
+		for (uint64_t a = p->foff, b = a + p->len, n; a < b; a += n) {
+			n = run_len(a, b);
+			run_t *r = &h->run[atomic_fetch_add(&h->nrun, 1)];
+			r->off = a;
+			r->len = n;
+			b3_subtree(data + (a - p->foff), n, a, r->cv);
+		}
+		if (atomic_fetch_sub(&h->left, p->len) == p->len) {
+			size_t n = atomic_load(&h->nrun);
+			run_t *tmp = xrealloc(NULL, n * sizeof *tmp);
+			sort_runs(h->run, n, tmp);
+			free(tmp);
+			subtree(h->run, n, 0, g_files[p->file].size, h->digest, 1);
+		}
+	}
+	atomic_fetch_add(&g_hashns, now_ns() - t0);
+}
+
 /* ---- the ring: block b lives in slot b % g_slots until it is written ---- */
 
 static uint8_t *g_buf;
-static size_t g_slots, g_nblocks;
+static size_t g_slots;
 static atomic_size_t *g_left;		/* per slot: bytes still to be read into it */
 static atomic_size_t g_written;		/* blocks written, so slots free again */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -338,12 +486,6 @@ static size_t g_framecap, *g_framelen;
 static atomic_size_t *g_frameof;	/* 1 + the block whose frame this is */
 static uint64_t g_writewait, g_syncns;
 
-static size_t block_len(size_t b)
-{
-	uint64_t left = g_total - (uint64_t)b * g_block;
-	return left < g_block ? (size_t)left : g_block;
-}
-
 static atomic_size_t g_nextpiece;
 
 static void *reader(void *arg)
@@ -354,7 +496,7 @@ static void *reader(void *arg)
 	for (size_t i; (i = atomic_fetch_add(&g_nextpiece, 1)) < g_npc;) {
 		const piece_t *p = &g_pc[i];
 		const file_t *f = &g_files[p->file];
-		size_t b = p->soff / g_block, slot = b % g_slots;
+		size_t b = p->block, slot = b % g_slots;
 		if (b >= atomic_load(&g_written) + g_slots) {
 			uint64_t t0 = now_ns();
 			pthread_mutex_lock(&g_mu);
@@ -363,7 +505,7 @@ static void *reader(void *arg)
 			pthread_mutex_unlock(&g_mu);
 			atomic_fetch_add(&g_readwait, now_ns() - t0);
 		}
-		uint8_t *dst = g_buf + slot * g_block + p->soff % g_block;
+		uint8_t *dst = g_buf + slot * g_block + p->boff;
 		size_t got = 0;
 		if (cur != p->file) {
 			if (fd >= 0)
@@ -384,7 +526,11 @@ static void *reader(void *arg)
 		if (got < p->len) {
 			complain(g_names + f->name, errno ? strerror(errno) : "shrank while being read; zeros written instead");
 			memset(dst + got, 0, p->len - got);
+			if (g_hash)
+				atomic_store(&g_hashes[p->file].bad, 1);
 		}
+		if (g_hash)
+			hash_piece(p, dst);
 		if (atomic_fetch_sub(&g_left[slot], p->len) == p->len) {
 			pthread_mutex_lock(&g_mu);
 			pthread_cond_broadcast(&g_filled);
@@ -425,7 +571,7 @@ static void *compressor(void *arg)
 			pthread_mutex_unlock(&g_mu);
 			atomic_fetch_add(&g_compwait, now_ns() - t0);
 		}
-		size_t n = ZSTD_compress2(z, g_frames + slot * g_framecap, g_framecap, g_buf + slot * g_block, block_len(b));
+		size_t n = ZSTD_compress2(z, g_frames + slot * g_framecap, g_framecap, g_buf + slot * g_block, g_len[b]);
 		if (ZSTD_isError(n)) {
 			errno = 0;
 			die("zstd: %s", ZSTD_getErrorName(n));
@@ -504,12 +650,11 @@ static void write_full(int fd, const uint8_t *p, size_t n, uint64_t off)
 static void release(size_t b)
 {
 	if (b + g_slots < g_nblocks)
-		atomic_store(&g_left[b % g_slots], block_len(b + g_slots));
+		atomic_store(&g_left[b % g_slots], g_len[b + g_slots]);
 	pthread_mutex_lock(&g_mu);
 	atomic_store(&g_written, b + 1);
 	pthread_cond_broadcast(&g_freed);
-	if (g_level)	/* a compressor may be waiting for the block that now has this slot */
-		pthread_cond_broadcast(&g_filled);
+	pthread_cond_broadcast(&g_filled);	/* a compressor may be waiting for the block that now has this slot */
 	pthread_mutex_unlock(&g_mu);
 }
 
@@ -521,59 +666,42 @@ static void write_padded(int fd, uint8_t *p, size_t n, uint64_t off)
 	write_full(fd, p, n + pad, off);
 }
 
-static void write_blocks(void)
+/* Wait for block b, or with -z its frame. */
+static const uint8_t *next_block(size_t b, size_t *n)
 {
-	const size_t per = g_split / g_block;
-	int fd = -1;
-	for (size_t b = 0; b < g_nblocks; b++) {
-		size_t slot = b % g_slots;
-		if (!block_full(b)) {
-			uint64_t t0 = now_ns();
-			pthread_mutex_lock(&g_mu);
-			while (!block_full(b))
-				pthread_cond_wait(&g_filled, &g_mu);
-			pthread_mutex_unlock(&g_mu);
-			g_writewait += now_ns() - t0;
-		}
-		if (!g_discard) {
-			size_t part = b / per;
-			uint64_t left = g_total - (uint64_t)part * g_split, size = left < g_split ? left : g_split;
-			if (b % per == 0)
-				fd = part_open(part, g_nblocks > per, size);
-			write_padded(fd, g_buf + slot * g_block, block_len(b), (uint64_t)(b % per) * g_block);
-			if (b % per == per - 1 || b + 1 == g_nblocks)
-				part_close(fd, part, size);
-		}
-		release(b);
+	size_t slot = b % g_slots;
+	pthread_cond_t *c = g_level ? &g_packed : &g_filled;
+#define READY (g_level ? atomic_load(&g_frameof[slot]) == b + 1 : block_full(b))
+	if (!READY) {
+		uint64_t t0 = now_ns();
+		pthread_mutex_lock(&g_mu);
+		while (!READY)
+			pthread_cond_wait(c, &g_mu);
+		pthread_mutex_unlock(&g_mu);
+		g_writewait += now_ns() - t0;
 	}
+#undef READY
+	*n = g_level ? g_framelen[slot] : g_len[b];
+	return g_level ? g_frames + slot * g_framecap : g_buf + slot * g_block;
 }
 
 /*
- * Frames have any length, so they are gathered into whole blocks for writing.
- * A part ends between frames, so each part is a valid .zst file by itself.
+ * Blocks and frames have any length, so they are gathered into full buffers for
+ * writing. A part ends between them: with -z, each is a valid .zst by itself.
  */
-static void write_frames(void)
+static void write_all(void)
 {
-	/* If even incompressible data fits in one part, call it OUT; else number them. */
-	const int numbered = (uint64_t)g_nblocks * g_framecap > g_split;
+	/* If the most it can come to fits in one part, call that OUT; else number them. */
+	const int numbered = (g_level ? (uint64_t)g_nblocks * g_framecap : g_total) > g_split;
 	uint8_t *w;
 	if (posix_memalign((void **)&w, ALIGN, g_block))
 		die("out of memory");
 	size_t part = 0, fill = 0;
-	uint64_t off = 0;	/* in this part, of w[0] */
+	uint64_t off = 0, done = 0;	/* in this part, of w[0]; of the blocks, before b */
 	int fd = -1;
 	for (size_t b = 0; b < g_nblocks; b++) {
-		size_t slot = b % g_slots;
-		if (atomic_load(&g_frameof[slot]) != b + 1) {
-			uint64_t t0 = now_ns();
-			pthread_mutex_lock(&g_mu);
-			while (atomic_load(&g_frameof[slot]) != b + 1)
-				pthread_cond_wait(&g_packed, &g_mu);
-			pthread_mutex_unlock(&g_mu);
-			g_writewait += now_ns() - t0;
-		}
-		const uint8_t *p = g_frames + slot * g_framecap;
-		size_t n = g_framelen[slot];
+		size_t n;
+		const uint8_t *p = next_block(b, &n);
 		if (g_discard) {
 			g_written_bytes += n;
 			release(b);
@@ -585,8 +713,7 @@ static void write_frames(void)
 			fd = -1;
 		}
 		if (fd < 0) {
-			uint64_t left = g_total - (uint64_t)b * g_block;
-			fd = part_open(part, numbered, left < g_split ? left : g_split);
+			fd = part_open(part, numbered, g_total - done < g_split ? g_total - done : g_split);
 			off = fill = 0;
 		}
 		while (n) {
@@ -600,6 +727,7 @@ static void write_frames(void)
 				fill = 0;
 			}
 		}
+		done += g_len[b];
 		release(b);
 	}
 	if (fd >= 0) {
@@ -619,10 +747,7 @@ static void *writer(void *arg)
 		g_parts = xrealloc(NULL, (g_nblocks + 1) * sizeof *g_parts);
 	if (!g_discard && !g_total)
 		part_close(part_open(0, 0, 0), 0, 0);
-	if (g_level)
-		write_frames();
-	else
-		write_blocks();
+	write_all();
 	return NULL;
 }
 
@@ -635,7 +760,6 @@ static void *compress_all(void *arg)
 
 static void copy(void)
 {
-	g_nblocks = (g_total + g_block - 1) / g_block;
 	if (g_level)
 		g_framecap = (ZSTD_compressBound(g_block) + ALIGN - 1) / ALIGN * ALIGN;
 	g_slots = g_ring / (g_block + g_framecap);
@@ -647,7 +771,7 @@ static void copy(void)
 	madvise(g_buf, g_slots * g_block, MADV_HUGEPAGE);
 	g_left = xrealloc(NULL, g_slots * sizeof *g_left);
 	for (size_t i = 0; i < g_slots; i++)
-		atomic_init(&g_left[i], i < g_nblocks ? block_len(i) : 0);
+		atomic_init(&g_left[i], i < g_nblocks ? g_len[i] : 0);
 	if (g_level) {
 		g_frames = mmap(NULL, g_slots * g_framecap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (g_frames == MAP_FAILED)
@@ -685,15 +809,29 @@ static void sync_outdir(void)
 
 /* ---- main ---- */
 
-static void write_map(const char *path)
+/* Refuses to overwrite, except that /dev/null will do. */
+static FILE *side_open(int which, const char *path)
 {
-	FILE *o = fopen(path, "wx");
+	int null = !strcmp(path, "/dev/null");
+	FILE *o = fopen(path, null ? "we" : "wxe");
 	if (!o)
 		die("%s", path);
+	if (!null)
+		g_side[which] = path;
+	return o;
+}
+
+static void write_map(const char *path)
+{
+	FILE *o = side_open(0, path);
+	uint64_t start = 0;	/* of the block, in the stream */
 	fputs("# stream_offset\tfile_offset\tlength\tinode\tname (\\xHH: control characters and backslash)\n", o);
 	for (size_t i = 0; i < g_npc; i++) {
-		const file_t *f = &g_files[g_pc[i].file];
-		fprintf(o, "%" PRIu64 "\t%" PRIu64 "\t%" PRIu32 "\t%" PRIu64 "\t", g_pc[i].soff, g_pc[i].foff, g_pc[i].len, f->ino);
+		const piece_t *p = &g_pc[i];
+		const file_t *f = &g_files[p->file];
+		if (i && p->block != p[-1].block)
+			start += g_len[p[-1].block];
+		fprintf(o, "%" PRIu64 "\t%" PRIu64 "\t%" PRIu32 "\t%" PRIu64 "\t", start + p->boff, p->foff, p->len, f->ino);
 		for (const unsigned char *c = (const unsigned char *)g_names + f->name; *c; c++)
 			if (*c < 0x20 || *c == '\\' || *c == 0x7f)
 				fprintf(o, "\\x%02x", *c);
@@ -702,6 +840,43 @@ static void write_map(const char *path)
 		fputc('\n', o);
 	}
 	if (fclose(o))
+		die("%s", path);
+}
+
+static int by_name(const void *a, const void *b)
+{
+	return strcmp(g_names + g_files[*(const uint32_t *)a].name, g_names + g_files[*(const uint32_t *)b].name);
+}
+
+/* As b3sum prints it, so that b3sum --check reads it: odd names start with a backslash. */
+static void write_hashes(FILE *o, const char *path)
+{
+	uint32_t *ix = xrealloc(NULL, g_nfiles * sizeof *ix);
+	for (size_t i = 0; i < g_nfiles; i++)
+		ix[i] = (uint32_t)i;
+	qsort(ix, g_nfiles, sizeof *ix, by_name);
+	for (size_t i = 0; i < g_nfiles; i++) {
+		const char *name = g_names + g_files[ix[i]].name;
+		if (!g_files[ix[i]].ok || atomic_load(&g_hashes[ix[i]].bad))
+			continue;
+		if (strpbrk(name, "\\\n\r"))
+			fputc('\\', o);
+		char hex[2 * B3_OUT + 3];	/* and two spaces; printf a byte at a time is slow */
+		for (unsigned k = 0; k < B3_OUT; k++) {
+			hex[2 * k] = "0123456789abcdef"[g_hashes[ix[i]].digest[k] >> 4];
+			hex[2 * k + 1] = "0123456789abcdef"[g_hashes[ix[i]].digest[k] & 15];
+		}
+		memcpy(hex + 2 * B3_OUT, "  ", 3);
+		fputs(hex, o);
+		for (; *name; name++)
+			if (*name == '\\' || *name == '\n' || *name == '\r')
+				fprintf(o, "\\%c", *name == '\n' ? 'n' : *name == '\r' ? 'r' : '\\');
+			else
+				fputc(*name, o);
+		fputc('\n', o);
+	}
+	free(ix);
+	if (fflush(o) || (fsync(fileno(o)) && errno != EINVAL) || fclose(o))
 		die("%s", path);
 }
 
@@ -715,6 +890,7 @@ static int usage(void)
 	      "  -m SIZE   memory for the ring of blocks (128M; 256M with -z)\n"
 	      "  -s SIZE   split the output into files of at most SIZE (just under 4G)\n"
 	      "  -B        write through the page cache, not with O_DIRECT\n"
+	      "  -H FILE   also hash every file with BLAKE3; FILE is for b3sum --check, in DIR\n"
 	      "  -M FILE   also write a map: which bytes of which file went where\n"
 	      "SIZE takes K, M or G.\n", stderr);
 	return 2;
@@ -752,9 +928,9 @@ static uint64_t size_arg(const char *s)
 
 int main(int argc, char **argv)
 {
-	const char *map = NULL;
+	const char *map = NULL, *hashes = NULL;
 	int compress = 0, ncomp = 0;
-	for (int c; (c = getopt(argc, argv, "z:c:t:b:m:s:BM:")) != -1;)
+	for (int c; (c = getopt(argc, argv, "z:c:t:b:m:s:BH:M:")) != -1;)
 		switch (c) {
 		case 'z': g_level = atoi(optarg); compress = 1; break;
 		case 'c': g_ncomp = (unsigned)atoi(optarg); ncomp = 1; break;
@@ -763,17 +939,18 @@ int main(int argc, char **argv)
 		case 'm': g_ring = size_arg(optarg); break;
 		case 's': g_split = size_arg(optarg); break;
 		case 'B': g_direct = 0; break;
+		case 'H': hashes = optarg; break;
 		case 'M': map = optarg; break;
 		default: return usage();
 		}
 	if (argc - optind != 2)
 		return usage();
-	if (!g_split)	/* the most blocks that stay under 4 GiB, FAT32's limit */
-		g_split = (((uint64_t)4 << 30) - 1) / g_block * g_block;
+	if (!g_split)	/* just under 4 GiB, FAT32's limit */
+		g_split = ((uint64_t)4 << 30) - ((uint64_t)4 << 20);
 	errno = 0;
 	if (g_readers < 1 || g_readers > 1024)
 		die("-t must be 1 to 1024");
-	if (g_block % ALIGN || g_block > (1u << 30))
+	if (g_block % ALIGN || g_block % CUT || g_block > (1u << 30))
 		die("-b must be a multiple of 4K, and at most 1G");
 	if (compress && (g_level < 1 || g_level > 19))
 		die("-z must be 1 to 19");
@@ -786,10 +963,8 @@ int main(int argc, char **argv)
 		g_ring = (compress ? 256u : 128u) << 20;
 	if (g_ring < (compress ? 5 : 2) * g_block)
 		die(compress ? "-m must hold at least five blocks with -z" : "-m must hold at least two blocks");
-	if (compress && g_split < 2 * g_block)
-		die("-s must be at least two blocks with -z");
-	if (!g_split || g_split % g_block)
-		die("-s must be a multiple of the block size");
+	if (g_split < (compress ? 2 : 1) * (uint64_t)g_block)
+		die(compress ? "-s must be at least two blocks with -z" : "-s must be at least one block");
 	g_out = argv[optind + 1];
 	g_discard = !strcmp(g_out, "/dev/null");
 	if ((g_dir = open(argv[optind], O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0)
@@ -802,6 +977,8 @@ int main(int argc, char **argv)
 
 	uint64_t t0 = now_ns();
 	plan();
+	if ((g_hash = hashes != NULL))
+		hash_plan();
 	uint64_t t1 = now_ns();
 	if (!g_discard) {
 		char *s = strdup(g_out), *slash = s ? strrchr(s, '/') : NULL;
@@ -815,15 +992,18 @@ int main(int argc, char **argv)
 			die("needs %" PRIu64 " MiB, but the destination has %" PRIu64 " MiB free",
 			    g_total >> 20, ((uint64_t)v.f_bavail * v.f_frsize) >> 20);
 		free(s);
-		struct sigaction sa = { .sa_handler = on_signal };
-		sigaction(SIGINT, &sa, NULL);
-		sigaction(SIGTERM, &sa, NULL);
-		sigaction(SIGHUP, &sa, NULL);
 	}
+	struct sigaction sa = { .sa_handler = on_signal };
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGHUP, &sa, NULL);
 	if (map)
 		write_map(map);
+	FILE *ho = hashes ? side_open(1, hashes) : NULL;	/* now, not after a long copy, if it cannot be */
 	uint64_t t2 = now_ns();
 	copy();
+	if (ho)
+		write_hashes(ho, hashes);
 	if (!g_discard) {
 		uint64_t t = now_ns();
 		sync_outdir();
@@ -849,6 +1029,9 @@ int main(int argc, char **argv)
 	printf("plan    %.3f s\n", plan_s);
 	printf("copy    %.3f s, of which %.3f s syncing\n", copy_s, (double)g_syncns / 1e9);
 	const double pct = copy_s > 0 ? 100 / 1e9 / copy_s : 0;
+	if (g_hash)
+		printf("hash    BLAKE3, %.2f s of CPU, %.1f GiB/s a thread\n", (double)atomic_load(&g_hashns) / 1e9,
+		       g_hashns ? (double)g_total / 1.073741824 / (double)atomic_load(&g_hashns) : 0);
 	printf("waits   readers for a free block %.0f%%", pct * (double)atomic_load(&g_readwait) / g_readers);
 	if (g_level)
 		printf(", compressors for a full one %.0f%%, writer for a frame %.0f%%\n",

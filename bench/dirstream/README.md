@@ -8,8 +8,9 @@ and writes, to be extended one design idea at a time.
 make                                  # needs gcc and libzstd-devel
 build/dirstream DIR OUT               # OUT must not exist
 build/dirstream -z 1 DIR OUT          # compressed; read it back with: cat OUT* | zstd -dc
+build/dirstream -H SUMS DIR OUT       # and hash every file; check with: cd DIR && b3sum -c SUMS
 build/dirstream DIR /dev/null         # all but the writing: the ceiling for the source
-make test                             # also needs clang (ThreadSanitizer) and python3
+make test                             # also needs clang (ThreadSanitizer), python3, b3sum, zstd
 ```
 
 - Not recursive. Only regular files are read. Symlinks, subdirectories and
@@ -20,7 +21,7 @@ make test                             # also needs clang (ThreadSanitizer) and p
   not be together: the order is the order on disk.
 - Output is one file, `OUT`, or `OUT.001`, `OUT.002`, ... if it needs more than
   one. The default limit is 4092 MiB, just under 4 GiB, so any filesystem takes
-  it. `-s` changes it.
+  it. `-s` changes it. Parts end between blocks, so most are a little smaller.
 - Exit status: 0 complete; 1 some file could not be read in full (it is named,
   and any bytes already given a place are zeros); 2 failed, output removed.
 
@@ -28,8 +29,9 @@ make test                             # also needs clang (ThreadSanitizer) and p
 
 1. **Plan.** List the directory. Open every file, in inode order on several
    threads, for its size and its place on disk (FIEMAP, which needs no root).
-   Cut files into pieces of at most 1 MiB and sort the pieces by disk address.
-   Each then has a fixed place in the stream, before any data is read.
+   Cut files into pieces of at most 1 MiB, sort the pieces by disk address, and
+   pack them into blocks. Each piece then has a fixed place in the stream,
+   before any data is read.
 2. **Copy.** 32 threads (`-t`) take the pieces in order and read each one
    straight into its place in a ring of 4 MiB blocks (`-b`), 128 MiB in all
    (`-m`). One thread writes finished blocks in order, with O_DIRECT (`-B` to go
@@ -43,6 +45,14 @@ to end and writes them in whole blocks. The output is split only between frames,
 so every part is a valid `.zst` file by itself. How many parts it will take is
 not known in advance, so they are numbered whenever more than one is possible,
 and a lone `OUT.001` is renamed `OUT` at the end.
+
+With `-H FILE`, every file gets its BLAKE3 digest, in `b3sum` format. Each reader
+hashes its piece right after reading it, from its place in the block: what is
+hashed is exactly what is written. A piece is a set of whole subtrees of its
+file's BLAKE3 tree, so pieces can be hashed in any order (`../levelup/b3tree`).
+The thread that hashes a file's last piece puts the tree together. For this,
+files are only cut at multiples of 4 KiB, so a block that cannot be filled
+exactly ends short. A file that could not be read in full gets no digest.
 
 The size decides what is read and the disk address only decides the order, so
 a wrong or missing address costs speed, not data. Holes are written as zeros.
@@ -82,6 +92,7 @@ Fully cold (`drop_caches`), assets, one run each:
 | the same SSD | 36.68 s | 122 MiB/s | 64% |
 | Aladdin, `-z 1` (1.70x) | 20.69 s | 216 MiB/s | 87% |
 | Aladdin, `-z 3` (1.83x) | 19.38 s | 230 MiB/s | 85% |
+| Aladdin, `-z 3 -H` | 19.37 s | 230 MiB/s | 85% |
 
 127 MiB/s is Aladdin's own limit: reading the same files back from the same
 place on the disk gave 131-135 MB/s, against 133 MB/s written. With `-z` the disk
@@ -101,6 +112,14 @@ Compression, output discarded, warm metadata (`octree`: median of 2):
 
 Level 1 costs nothing: the SSD is still the limit. Blocks of 1 or 16 MiB instead
 of 4 changed the size by under 1% at level 1.
+
+Hashing (`-H`), output discarded, warm metadata:
+
+| directory | without | with `-H` | with `-H -z 3` |
+|---|---|---|---|
+| assets | 8.41 s | 8.41 s | 8.43 s |
+| octree | 2.20 s | 2.20 s | 2.30 s |
+| tiny (100,000 files) | 1.15 s | 1.18 s | 1.18 s |
 
 **Do not compare write speeds on this SSD.** Plain 4 MiB O_DIRECT writes, with
 nothing else running, varied from 147 to 350 MB/s depending on how much had
