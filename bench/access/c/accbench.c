@@ -1142,7 +1142,14 @@ static void m_rawsort(const char *dev)
 	 * in the buffer and the rest of its last block in g_slack, so the buffer
 	 * holds only what will be hashed. With files smaller than a block that
 	 * halves what passes through the arena, which is larger than the cache.
-	 * The tail of the run's last block is not read at all.
+	 *
+	 * The run's last block is read whole too, its tail to g_slack. A read
+	 * that stops inside a page leaves the kernel's readahead state one page
+	 * short, so a run starting after a one-block gap no longer looks
+	 * sequential and readahead never ramps up. On tiny-aged, where 61% of
+	 * the gaps between runs are one block, skipping that tail made cold
+	 * reads 2.7x slower: 31,000 device requests of 14 KiB instead of
+	 * 4,400 of 144 KiB.
 	 */
 	static struct iovec iov[2 * RUN_MAX];
 	for (size_t i = 0; i < np;) {
@@ -1160,8 +1167,6 @@ static void m_rawsort(const char *dev)
 			for (size_t k = i; k < j; k++) {
 				uint64_t n = piece_bytes(bs, &pc[k], &lstart), span = (uint64_t)pc[k].nblk * bs;
 				size_t dn = (n + 63) & ~(size_t)63;	/* every piece starts cache-line aligned */
-				if (k + 1 == j)
-					span = dn = n;
 				iov[cnt++] = (struct iovec){ buf + o, dn };
 				if (span > dn)
 					iov[cnt++] = (struct iovec){ g_slack, span - dn };
