@@ -42,10 +42,11 @@ than the CPU's cache). Measured 2026-10-06, `warm-hash`, 12 threads, medians:
 | `tiny-aged` | 157 ms | 146 ms | 138 ms |
 | `tiny-fresh` | 116 ms | 102 ms | 110 ms |
 
-On `tiny-aged` the rest of the gap is not the read. Most likely it is cache
-misses on per-file bookkeeping, since disk order visits the files in random
-order: `tiny-fresh` runs the same code without the gap. The misses were not
-counted. The cold and warm regimes don't hash, so they still use one `pread`. `small`,
+On `tiny-aged` the rest of the gap was partly per-file bookkeeping, visited in
+scrambled order because disk order scrambles the files. Since 2026-12-25 each
+file's hash state is opened when its first piece arrives, which saves 7.7 ms
+(8 cache loads, 5.8 to 9.3). What remains varies with the cache load: see "Know
+before you trust the numbers". The cold and warm regimes don't hash, so they still use one `pread`. `small`,
 `real` and `huge` did not change, and nor did one thread.
 
 `e2fs` and `raw` share the transfer code. The only difference
@@ -208,6 +209,14 @@ so this runs as yourself: `ACCBENCH_PLAN_DUMP=x.plan c/build/accbench-gcc rawsor
   fragmentation layer.
 - **Loop devices use direct I/O.** This stops the backing file's page cache from
   serving reads a second time. Cold means cold for every method.
+- **A warm comparison needs several cache loads, not just several reps.** Warm
+  times depend on how the image happened to be loaded into the page cache, and
+  `bench` loads each image once, so all its warm reps share one load. Over 19
+  loads of `tiny-aged` (2026-12-25, 12 threads, read from the image file, not a
+  loop device), `rawsort` minus `raw` averaged +5.8 ms but ranged from -2.3 to
+  +10.1 ms, while reps within a load agreed closely. For a warm difference under
+  about 10%, run `bench` several times and compare the per-run differences. What
+  differs between loads is not known.
 - **`drop_caches` empties your desktop's page cache too**, before every cold run.
 - **Space:** the full default matrix makes about 50 GB of sparse image files,
   roughly 25 GB of it actually written. Runtime is on the order of 1–2 hours,
