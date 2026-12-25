@@ -158,11 +158,18 @@ The index (`-i -z 3` against `-H -z 3`, medians of 2 or 3): assets 8.46 s and
 Reading that archive (assets, 2,440 MiB) back from Aladdin, fully cold, 4 threads,
 one run each: `-T` 19.03 s, which is 128 MiB/s off the disk, its limit. Restoring to
 the SSD 35.61 s: 19.37 s reading, then 16.23 s waiting for `syncfs`, because the
-kernel had put off much of the writing until then.
+kernel had put off much of the writing until then. `unstream` has since been changed
+to start writing each piece at once (`sync_file_range`), so that it overlaps with the
+reading. Restoring a third of the files from an archive in RAM, read no faster than
+Aladdin allows, went from 13.6 and 14.4 s to 12.0 and 12.0 s on a freshly trimmed SSD.
+The full restore from Aladdin, fully cold, then took 19.36 s, of which 0.05 s was the
+final sync: as fast as Aladdin can be read. The SSD had been trimmed in between as well,
+so not all of the drop from 35.61 s is due to the change.
 
 Restoring, with archive and output both in RAM: octree 0.61 s, 100,000 tiny files
 0.29 s. One file out of those 100,000: 0.021 s, reading 1 block of 49.
 
-**Do not compare write speeds on this SSD.** Plain 4 MiB O_DIRECT writes, with
-nothing else running, varied from 147 to 350 MB/s depending on how much had
-just been written to it.
+**Trim an SSD before measuring writes on it.** This one had had no TRIM since boot,
+and plain 4 MiB O_DIRECT writes with nothing else running varied from 350 MB/s down to
+83. After `fstrim` (144.6 GiB) they held 374-378 MB/s over 8 GiB in a row. The "same
+SSD" row above was measured before that.

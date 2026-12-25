@@ -301,6 +301,25 @@ static void finish(uint32_t file, int fd)
 		die("%s: setting its mode and time", g_name[file]);
 }
 
+static void write_piece(int fd, const job_t *j, const uint8_t *data)
+{
+	for (size_t done = 0; done < j->len;) {
+		ssize_t r = pwrite(fd, data + done, j->len - done, (off_t)(j->foff + done));
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r <= 0)
+			die("%s: writing", g_name[j->file]);
+		done += (size_t)r;
+	}
+	/*
+	 * Have the disk start on it now, while the archive is still being read.
+	 * Left alone, the kernel keeps much of it in memory until the syncfs at the
+	 * end, which then took nearly as long as all the reading. Only a hint: it
+	 * makes nothing durable, and syncfs reports any error, so ignore them here.
+	 */
+	(void)sync_file_range(fd, (off_t)j->foff, j->len, SYNC_FILE_RANGE_WRITE);
+}
+
 static void put_piece(const job_t *j, const uint8_t *data)
 {
 	int fd = -1;
@@ -309,14 +328,7 @@ static void put_piece(const job_t *j, const uint8_t *data)
 		if (j->len >= AR_CUT && !data[0] && !memcmp(data, data + 1, j->len - 1))
 			atomic_store(&g_sparse[j->file], 1);	/* all zeros: leave a hole */
 		else
-			for (size_t done = 0; done < j->len;) {
-				ssize_t r = pwrite(fd, data + done, j->len - done, (off_t)(j->foff + done));
-				if (r < 0 && errno == EINTR)
-					continue;
-				if (r <= 0)
-					die("%s: writing", g_name[j->file]);
-				done += (size_t)r;
-			}
+			write_piece(fd, j, data);
 	}
 	if (fh_piece(&g_hash[j->file], j->foff, j->len, data))
 		finish(j->file, fd);
