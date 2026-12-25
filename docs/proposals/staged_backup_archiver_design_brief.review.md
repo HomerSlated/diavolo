@@ -18,12 +18,13 @@ Evidence cited:
 
 | Survives | Survives modified | Fails as stated |
 |---|---|---|
-| unified full/differential/incremental model | two-phase capture, as an optional *repack into a new archive* | "Fastest archive creation" by VFS crawl plus sorting |
-| change detection by (inode, size, mtime, ctime) | dedup: file-level first; FastCDC only if measured to pay | the catalogue as the single store of names and trees |
-| codec, cipher and parity IDs in the format | asset metadata: cache intrinsic facts by digest, key judgment by identity | zero-copy I/O alongside inline hashing or encryption |
+| unified full/differential/incremental model | two-phase capture, as an optional *repack into a new archive* | the catalogue as the single store of names and trees |
+| change detection by (inode, size, mtime, ctime) | dedup: file-level first; FastCDC only if measured to pay | zero-copy I/O alongside inline hashing or encryption |
+| codec, cipher and parity IDs in the format | asset metadata: cache intrinsic facts by digest, key judgment by identity | storing everything raw first to save time, when the target is a hard disk |
 | small-file packing; self-describing containers | RW mount: overlayfs over the read-only mount | unauthenticated stream encryption in Phase 1 |
 | hooks that shell out (clamd INSTREAM) | FTS5 search as a derived, rebuildable projection | in-place promotion and compaction (not immutable) |
 | retention with a "protected" flag | parity: per archive, and never mistaken for a second copy | deletions are never addressed |
+| | VFS crawl in disk order, with many reads in flight | |
 
 ## 1. The thesis: capture first, optimise later
 
@@ -32,13 +33,25 @@ chunking, compression, dedup and encryption to Phase 2.
 
 **Challenges.**
 
-- **The premise is unmeasured here.** Inline BLAKE3 costs almost nothing cold:
-  rawsort takes 1.35 s with hashing on tiny-aged, against 1.30 s without it
-  (2026-10-01). Compression is the open question.
+- **The premise fails for a hard-disk target (measured 2026-12-25).** Writing
+  4.4 GiB of game data to Aladdin with `bench/dirstream`, fully cold:
+
+  | inline compression | time | written |
+  |---|---|---|
+  | none | 35.1 s | 4,463 MiB |
+  | zstd level 1 | 20.7 s | 2,624 MiB |
+  | zstd level 3 | 19.4 s | 2,440 MiB |
+
+  Inline compression makes this backup faster, not slower: the disk takes about
+  127 MiB/s whatever it is given, so less data is less time. The CPU was never
+  the limit at these levels.
+- **Inline BLAKE3 costs almost nothing cold**, on accbench's evidence: rawsort
+  takes 1.35 s with hashing on tiny-aged, against 1.30 s without (2026-10-01).
+- **What dump suggested was about zlib.**
   - dump's measured 55 MB/s on the 233 GiB L0 ran with `-z` (zlib).
   - The project brief calls that "data-limited", but zlib may well have been the
     limit. That supports the brief's thesis *for zlib*.
-  - It says nothing about lz4 or zstd at level 1, which run several times faster.
+  - It said nothing about zstd at levels 1 to 3, which run several times faster.
 - **Staging multiplies the I/O on the target.** Phase 1 writes everything
   uncompressed, then Phase 2 reads it back and writes it again.
   - On one HDD target that is about 2–3× the bytes moved.
@@ -54,42 +67,46 @@ mutating anything: a `repack` that reads archive N and writes a new archive N′
 existing verify-gated pruning. This also suits a fast target and a slow codec, such
 as an NVMe stage and xz.
 
-**Deciding measurement.** Throughput of lz4 and zstd levels 1–3 (multi-threaded) on
-a representative sample, against Aladdin's sustained sequential write speed. If the
-codec runs faster than the disk, compressing inline makes the backup *faster*,
-because fewer bytes reach the slow target.
+**Where the thesis could still hold.** A target faster than the codec. The source
+SSD reads at about 528 MiB/s, and level 3 only just keeps up with that on six
+threads; a faster source and target would need level 1, or a later repack.
+Data that does not compress gains nothing either way.
 
 ## 2. Requirement 3, "Fastest archive creation": VFS crawl plus FIEMAP sort
+
+**Corrected 2026-12-25.** This section first said the claim fails, because
+accbench's `handle` method took 12.75 s on tiny-aged against 1.35 s for
+`rawsort`. That compared one read at a time with merged reads. The missing
+ingredient was reads in flight, not raw access to the disk.
 
 **Claim.** An inode- or extent-sorted VFS crawl gives peak read performance and
 "maximizes NVMe queue depth".
 
-**Challenges (measured).**
+**What the measurements say now.** `bench/dirstream` does what the brief
+describes, a VFS crawl sorted by FIEMAP, with 32 reads in flight. Fully cold:
 
-- **VFS reads cannot merge across files.** Readahead is per file.
+| source | through the VFS, 32 in flight | raw disk (`rawsort --ahead 64`) |
+|---|---|---|
+| 100,000 tiny files, aged | 1.39 s | 0.92 s |
+| 5,467 files, 4.4 GiB | 528 MiB/s | not run; about 530 MiB/s is the SSD's limit |
 
-  | method | tiny-fresh, cold-hash | tiny-aged, cold-hash |
-  |---|---|---|
-  | `handle` (open by handle, inode order) | 4.84 s | 12.75 s |
-  | `raw` (block-device parse) | 0.91 s | 10.68 s |
-  | `rawsort` (disk order across files) | 0.89 s | 1.35 s |
+The two tiny sets are alike but not the same files, and `rawsort` also hashed.
 
-  - On tiny-fresh, inode order *is* disk order, yet `handle` is still 5× slower
-    than raw.
-  - On aged layouts, only reading in disk order across file boundaries wins (7.9×).
-  - A per-file VFS crawl sorted by FIEMAP stays one request per file, which is the
-    `handle` column.
-- **Sorting does not create queue depth.** Concurrency does: several requests in
-  flight through io_uring or threads. Sorting cuts seeks on an HDD and helps merging.
-  It does not add parallelism.
-- **What VFS genuinely offers is independence from the filesystem:** it works on
-  NTFS, btrfs and XFS. That makes it the right *fallback backend*. It is not the
-  fast path for ext4.
+- **The claim survives, with reads in flight added.** Sorting alone does not
+  give them: it cuts seeks and helps merging, but only concurrency overlaps the
+  waiting. With one read at a time the same tool took 3.4 s.
+- **Raw access is still faster on masses of tiny files**, by about a third here,
+  since it opens nothing. For larger files both reach the SSD's limit.
+- **VFS costs less to use.** It needs no root, works on any filesystem, and
+  cannot disagree with data not yet written back.
 
-**What survives.** For each filesystem, a raw-parse backend where one exists (ext4
-through libext2fs or a hand-written reader), with VFS as the fallback. Plan the reads
-in disk order and merge across small gaps deliberately; kernel readahead must never
-be relied on for that (b6dfafb).
+**Not measured.** A recursive crawl of a whole filesystem (about 900,000 paths),
+and a hard disk as the source.
+
+**What survives.** Read in disk order with many reads in flight. VFS is a real
+candidate for the main path, not only a fallback; raw parsing has to earn its
+place on whole-filesystem runs, or on what only it can offer (dump's access to a
+snapshot without mounting it).
 
 ## 3. "Zero-copy I/O (io_uring / copy_file_range)"
 
@@ -262,8 +279,8 @@ INSTREAM during capture if its cost is measured and acceptable.
 
 ## Measurements that would settle the open claims
 
-1. **Codec throughput** (lz4 and zstd levels 1–3, multi-threaded) against
-   Aladdin's sustained write speed. This decides §1.
+1. ~~**Codec throughput** against Aladdin's sustained write speed.~~ Answered
+   2026-12-25: zstd levels 1 to 3 outrun it, so compress inline (§1).
 2. **Duplicate content:** file-level duplicate bytes on Root2, and the
    FastCDC duplicate ratio between two consecutive L0s. This decides §10.
 3. **SQLite WAL** on the NTFS target, if a catalogue ever lives there (§4).
