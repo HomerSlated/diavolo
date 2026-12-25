@@ -5,9 +5,10 @@ is a test bed for Diavolo's capture path: the smallest thing that reads, buffers
 and writes, to be extended one design idea at a time.
 
 ```sh
-make                                  # needs only gcc
+make                                  # needs gcc and libzstd-devel
 build/dirstream DIR OUT               # OUT must not exist
-build/dirstream DIR /dev/null         # read only: the ceiling for the source
+build/dirstream -z 1 DIR OUT          # compressed; read it back with: cat OUT* | zstd -dc
+build/dirstream DIR /dev/null         # all but the writing: the ceiling for the source
 make test                             # also needs clang (ThreadSanitizer) and python3
 ```
 
@@ -35,12 +36,24 @@ make test                             # also needs clang (ThreadSanitizer) and p
    through the page cache). When the ring is full the readers wait, so memory
    stays bounded however large the directory is.
 
+With `-z N`, a pool of threads (`-c`) sits between the two and turns each block
+into one zstd frame, with a checksum. Each slot of the ring then also has room
+for its frame, and the default ring is 256 MiB. The writer packs the frames end
+to end and writes them in whole blocks. The output is split only between frames,
+so every part is a valid `.zst` file by itself. How many parts it will take is
+not known in advance, so they are numbered whenever more than one is possible,
+and a lone `OUT.001` is renamed `OUT` at the end.
+
 The size decides what is read and the disk address only decides the order, so
 a wrong or missing address costs speed, not data. Holes are written as zeros.
 
 From accbench it takes disk order and many reads in flight. It does not take
 the raw device: that needs root, and on a mounted filesystem the device can
 disagree with files not yet written back. The price is one open per file.
+
+`-c` defaults to one thread per physical core. zstd runs out of cache before it
+runs out of CPUs: with the source in RAM, level 3 did 546 MiB/s on 6 threads but
+343 on 12, taking six times the cycles for the same instructions.
 
 The `waits` line shows which side is the bottleneck. Readers waiting for a free
 block means the output is slower; the writer waiting for a full one means the
@@ -67,9 +80,27 @@ Fully cold (`drop_caches`), assets, one run each:
 | `/dev/null` | 8.46 s | 528 MiB/s | 0% |
 | Aladdin (HDD, NTFS) | 35.12 s | 127 MiB/s | 93% |
 | the same SSD | 36.68 s | 122 MiB/s | 64% |
+| Aladdin, `-z 1` (1.70x) | 20.69 s | 216 MiB/s | 87% |
+| Aladdin, `-z 3` (1.83x) | 19.38 s | 230 MiB/s | 85% |
 
 127 MiB/s is Aladdin's own limit: reading the same files back from the same
-place on the disk gave 131-135 MB/s, against 133 MB/s written.
+place on the disk gave 131-135 MB/s, against 133 MB/s written. With `-z` the disk
+still takes about 127 MiB/s, now of compressed data.
+
+The tiny directory, also fully cold: 1.39 s to `/dev/null`, of which 0.28 s is
+the plan (0.07 s with the inodes cached).
+
+Compression, output discarded, warm metadata (`octree`: median of 2):
+
+| level | octree, time | smaller by | assets, time | smaller by |
+|---|---|---|---|---|
+| none | 2.19 s | | 8.42 s | |
+| 1 | 2.21 s | 2.86x | 8.47 s | 1.70x |
+| 3 | 2.59 s | 2.92x | 8.58 s | 1.83x |
+| 6 | | | 19.84 s | 1.87x |
+
+Level 1 costs nothing: the SSD is still the limit. Blocks of 1 or 16 MiB instead
+of 4 changed the size by under 1% at level 1.
 
 **Do not compare write speeds on this SSD.** Plain 4 MiB O_DIRECT writes, with
 nothing else running, varied from 147 to 350 MB/s depending on how much had

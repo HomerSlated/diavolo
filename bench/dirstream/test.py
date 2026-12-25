@@ -27,9 +27,17 @@ def parts(out):
     return [out] if os.path.exists(out) else sorted(glob.glob(glob.escape(out) + ".*"))
 
 
-def rebuild(src, out, mapfile):
+def rebuild(src, out, mapfile, zstd=False):
     """'' if the stream holds exactly the regular files of src, else what is wrong."""
-    stream = b"".join(open(p, "rb").read() for p in parts(out))
+    stream = b""
+    for p in parts(out):                              # each part must decompress by itself
+        data = open(p, "rb").read()
+        if zstd:
+            r = subprocess.run(["zstd", "-dcq"], input=data, capture_output=True)
+            if r.returncode:
+                return f"{p} is not a valid .zst file: {r.stderr[:200]}"
+            data = r.stdout
+        stream += data
     got, end = collections.defaultdict(dict), 0
     for line in open(mapfile, encoding="utf-8", errors="surrogateescape"):
         if line.startswith("#"):
@@ -84,7 +92,10 @@ def suite(base):
 
     n = 0
     for opts in ([], ["-B"], ["-t", 1], ["-b", "4K", "-m", "8K"], ["-b", "4K", "-m", "64K", "-s", "1M", "-t", 64],
-                 ["-b", "64K", "-m", "128K", "-s", "5M", "-B"], ["-b", "1M", "-s", "1M"], ["-b", "32M", "-m", "64M"]):
+                 ["-b", "64K", "-m", "128K", "-s", "5M", "-B"], ["-b", "1M", "-s", "1M"], ["-b", "32M", "-m", "64M"],
+                 ["-z", 1], ["-z", 1, "-B", "-c", 1, "-t", 1], ["-z", 3, "-b", "4K", "-m", "20K", "-c", 5],
+                 ["-z", 1, "-b", "4K", "-m", "64K", "-s", "1M", "-c", 40, "-t", 64], ["-z", 9, "-b", "64K", "-m", "1M", "-s", "5M"],
+                 ["-z", 1, "-b", "1M", "-m", "5M", "-s", "3G"], ["-z", 1, "-s", "12M"]):
         for binary in (BIN, TSAN):
             n += 1
             out, m = f"{base}/out{n}", f"{base}/map{n}"
@@ -92,11 +103,12 @@ def suite(base):
             what = f"{os.path.basename(binary)} {opts}"
             check(what, r.returncode == 0 and "WARNING" not in r.stderr, f"rc={r.returncode} {r.stderr[:600]}")
             if r.returncode == 0:
-                check(what + " contents", not (why := rebuild(src, out, m)), why)
+                check(what + " contents", not (why := rebuild(src, out, m, "-z" in opts)), why)
                 if "-s" in opts:
-                    lim = {"1M": 1 << 20, "5M": 5 << 20}[opts[opts.index("-s") + 1]]
-                    sizes = [os.path.getsize(p) for p in parts(out)]
-                    check(what + " split", all(s == lim for s in sizes[:-1]) and 0 < sizes[-1] <= lim and len(sizes) > 1, sizes)
+                    s = opts[opts.index("-s") + 1]
+                    lim, sizes = int(s[:-1]) << {"M": 20, "G": 30}[s[-1]], [os.path.getsize(p) for p in parts(out)]
+                    full = lim if "-z" not in opts else lim - 70000 if s != "12M" else lim - (5 << 20)   # a part ends between frames
+                    check(what + " split", all(full <= z <= lim for z in sizes[:-1]) and 0 < sizes[-1] <= lim and (len(sizes) > 1) == (s != "3G"), sizes)
             for p in parts(out) + [m]:
                 if os.path.exists(p):
                     os.unlink(p)
@@ -104,6 +116,17 @@ def suite(base):
     os.mkdir(base + "/empty")
     r = run([base + "/empty", base + "/e"])
     check("empty dir", r.returncode == 0 and os.path.getsize(base + "/e") == 0, r.stderr)
+    r = run(["-z", 1, base + "/empty", base + "/ez"])
+    check("empty dir, -z", r.returncode == 0 and os.path.getsize(base + "/ez") == 0, r.stderr)
+
+    # might need two parts, turns out to need one: gets the plain name
+    os.mkdir(base + "/soft")
+    with open(base + "/soft/zeros", "wb") as f:
+        f.write(bytes(20 << 20))
+    r = run(["-z", 1, "-s", "8M", base + "/soft", base + "/one"])
+    check("one part after all", r.returncode == 0 and parts(base + "/one") == [base + "/one"] and not glob.glob(base + "/one.*"), (r.stderr, r.stdout))
+    r = run(["-z", 1, src, "/dev/null"])
+    check("/dev/null, -z", r.returncode == 0 and "discarded; zstd" in r.stdout, r.stderr)
     r = run([src, "/dev/null"])
     check("/dev/null", r.returncode == 0 and "discarded" in r.stdout and not os.path.isfile("/dev/null"), r.stderr)
 
@@ -118,7 +141,8 @@ def suite(base):
     check("missing input", r.returncode == 2 and not os.path.exists(base + "/x"), r.stderr)
     r = run([src, base + "/nodir/x"])
     check("missing output dir", r.returncode == 2, r.stderr)
-    for bad in (["-b", "5000"], ["-b", "0"], ["-b", "-4K"], ["-s", "5M"], ["-m", "4M"], ["-t", "0"], ["-b", "4KK"], ["-z"]):
+    for bad in (["-b", "5000"], ["-b", "0"], ["-b", "-4K"], ["-s", "5M"], ["-m", "4M"], ["-t", "0"], ["-b", "4KK"], ["-Z"], ["-z", "0"], ["-z", "20"], ["-z", "x"],
+                ["-c", "4"], ["-z", "1", "-c", "0"], ["-z", "1", "-m", "16M"], ["-z", "1", "-s", "4M"]):
         r = run([*bad, src, base + "/x"])
         check(f"refuses {bad}", r.returncode == 2 and not os.path.exists(base + "/x"), r.stderr)
 

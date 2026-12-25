@@ -4,16 +4,18 @@
  *   dirstream [options] DIR OUT
  *
  * DIR is not entered recursively. OUT must not exist; /dev/null discards the
- * data, which measures reading alone. OUT is a bare stream of file contents:
- * no header, no names, no index. See README.md.
+ * data, which measures everything but writing. OUT is a bare stream of file
+ * contents, optionally zstd-compressed: no names, no index. See README.md.
  *
  * plan   list DIR, then open every file in inode order to get its size and its
  *        place on disk (FIEMAP). Cut the files into pieces, sort those by disk
  *        address, and give each its place in the stream. That fixes the whole
  *        output before a byte of data is read.
  * copy   reader threads take the pieces in order and pread each one straight
- *        into its place in a ring of blocks. One writer writes whole blocks,
- *        in order. The ring bounds memory, and stalls whichever side is ahead.
+ *        into its place in a ring of blocks. With -z, a pool of compressors
+ *        turns each full block into one zstd frame. One writer writes the
+ *        blocks, or the frames, in order. The ring bounds memory, and stalls
+ *        whichever side is ahead.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -36,6 +38,7 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#include <zstd.h>
 
 #include "../levelup/sort/radix.h"
 
@@ -63,10 +66,12 @@ RADIX_DEFINE(sort_pieces, piece_t, PHYS)
 #define INO(x) ((x).ino)
 RADIX_DEFINE(sort_files, file_t, INO)
 
-static size_t g_block = 4u << 20, g_ring = 128u << 20;
+static size_t g_block = 4u << 20, g_ring;
 static uint64_t g_split;
 static unsigned g_readers = 32;
 static int g_direct = 1;
+static int g_level;			/* zstd level; 0: do not compress */
+static unsigned g_ncomp;		/* compressor threads */
 
 static int g_dir;
 static char *g_names;
@@ -324,7 +329,13 @@ static atomic_size_t *g_left;		/* per slot: bytes still to be read into it */
 static atomic_size_t g_written;		/* blocks written, so slots free again */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_filled = PTHREAD_COND_INITIALIZER, g_freed = PTHREAD_COND_INITIALIZER;
-static atomic_ullong g_readwait;	/* ns, summed over the readers */
+static pthread_cond_t g_packed = PTHREAD_COND_INITIALIZER;
+static atomic_ullong g_readwait, g_compwait;	/* ns, summed over the threads */
+
+/* With -z, beside each slot: the frame made from its block. */
+static uint8_t *g_frames;
+static size_t g_framecap, *g_framelen;
+static atomic_size_t *g_frameof;	/* 1 + the block whose frame this is */
 static uint64_t g_writewait, g_syncns;
 
 static size_t block_len(size_t b)
@@ -376,7 +387,7 @@ static void *reader(void *arg)
 		}
 		if (atomic_fetch_sub(&g_left[slot], p->len) == p->len) {
 			pthread_mutex_lock(&g_mu);
-			pthread_cond_signal(&g_filled);
+			pthread_cond_broadcast(&g_filled);
 			pthread_mutex_unlock(&g_mu);
 		}
 	}
@@ -385,14 +396,61 @@ static void *reader(void *arg)
 	return NULL;
 }
 
+/* ---- compressors: one block in, one frame out ---- */
+
+static atomic_size_t g_nextblock;
+
+/* Block b has a slot, and every byte of it has been read. */
+static int block_full(size_t b)
+{
+	return b < atomic_load(&g_written) + g_slots && !atomic_load(&g_left[b % g_slots]);
+}
+
+static void *compressor(void *arg)
+{
+	(void)arg;
+	ZSTD_CCtx *z = ZSTD_createCCtx();
+	if (!z || ZSTD_isError(ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, g_level)) ||
+	    ZSTD_isError(ZSTD_CCtx_setParameter(z, ZSTD_c_checksumFlag, 1))) {
+		errno = 0;
+		die("zstd: cannot set up level %d", g_level);
+	}
+	for (size_t b; (b = atomic_fetch_add(&g_nextblock, 1)) < g_nblocks;) {
+		size_t slot = b % g_slots;
+		if (!block_full(b)) {
+			uint64_t t0 = now_ns();
+			pthread_mutex_lock(&g_mu);
+			while (!block_full(b))
+				pthread_cond_wait(&g_filled, &g_mu);
+			pthread_mutex_unlock(&g_mu);
+			atomic_fetch_add(&g_compwait, now_ns() - t0);
+		}
+		size_t n = ZSTD_compress2(z, g_frames + slot * g_framecap, g_framecap, g_buf + slot * g_block, block_len(b));
+		if (ZSTD_isError(n)) {
+			errno = 0;
+			die("zstd: %s", ZSTD_getErrorName(n));
+		}
+		g_framelen[slot] = n;
+		pthread_mutex_lock(&g_mu);
+		atomic_store(&g_frameof[slot], b + 1);
+		pthread_cond_signal(&g_packed);
+		pthread_mutex_unlock(&g_mu);
+	}
+	ZSTD_freeCCtx(z);
+	return NULL;
+}
+
 /* ---- writer ---- */
 
 static int g_discard;
 
-static int part_open(size_t part, size_t nparts)
+static uint64_t g_written_bytes;	/* in the output files */
+
+/* numbered: OUT.001 and so on, not OUT. want: bytes to reserve, if they fit. */
+static int part_open(size_t part, int numbered, uint64_t want)
 {
 	char *name;
-	if ((nparts > 1 ? asprintf(&name, "%s.%03zu", g_out, part + 1) : asprintf(&name, "%s", g_out)) < 0)
+	if ((numbered ? asprintf(&name, "%s.%03zu", g_out, part + 1) : asprintf(&name, "%s", g_out)) < 0)
 		die("out of memory");
 	const int fl = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
 	int fd = open(name, fl | (g_direct ? O_DIRECT : 0), 0666);
@@ -405,17 +463,20 @@ static int part_open(size_t part, size_t nparts)
 		die("%s", name);
 	g_parts[part] = name;
 	atomic_store(&g_nparts, part + 1);
-	uint64_t left = g_total - part * g_split, len = left < g_split ? left : g_split;
-	if (len && fallocate(fd, 0, 0, (off_t)len) && errno != EOPNOTSUPP && errno != ENOSYS)
-		die("%s: reserving %" PRIu64 " bytes", name, len);
+	struct statvfs v;
+	if (g_level && (fstatvfs(fd, &v) || (uint64_t)v.f_bavail * v.f_frsize < want))
+		want = 0;	/* a guess at the size: if there is no room for it, the frames may still fit */
+	if (want && fallocate(fd, 0, 0, (off_t)want) && errno != EOPNOTSUPP && errno != ENOSYS)
+		die("%s: reserving %" PRIu64 " bytes", name, want);
 	return fd;
 }
 
-static void part_close(int fd, size_t part)
+static void part_close(int fd, size_t part, uint64_t size)
 {
-	uint64_t left = g_total - part * g_split, t0 = now_ns();
-	if (ftruncate(fd, (off_t)(left < g_split ? left : g_split)) || fsync(fd) || close(fd))
+	uint64_t t0 = now_ns();
+	if (ftruncate(fd, (off_t)size) || fsync(fd) || close(fd))
 		die("%s", g_parts[part]);
+	g_written_bytes += size;
 	g_syncns += now_ns() - t0;
 }
 
@@ -439,49 +500,145 @@ static void write_full(int fd, const uint8_t *p, size_t n, uint64_t off)
 	}
 }
 
-static void *writer(void *arg)
+/* Block b is out: its slot is block b + g_slots's from now on. */
+static void release(size_t b)
 {
-	(void)arg;
-	const size_t per = g_split / g_block, nparts = g_total ? (g_nblocks + per - 1) / per : 1;
+	if (b + g_slots < g_nblocks)
+		atomic_store(&g_left[b % g_slots], block_len(b + g_slots));
+	pthread_mutex_lock(&g_mu);
+	atomic_store(&g_written, b + 1);
+	pthread_cond_broadcast(&g_freed);
+	if (g_level)	/* a compressor may be waiting for the block that now has this slot */
+		pthread_cond_broadcast(&g_filled);
+	pthread_mutex_unlock(&g_mu);
+}
+
+/* O_DIRECT needs whole ALIGNs: pad p, which has room; part_close cuts it off. */
+static void write_padded(int fd, uint8_t *p, size_t n, uint64_t off)
+{
+	size_t pad = (ALIGN - n % ALIGN) % ALIGN;
+	memset(p + n, 0, pad);
+	write_full(fd, p, n + pad, off);
+}
+
+static void write_blocks(void)
+{
+	const size_t per = g_split / g_block;
 	int fd = -1;
-	if (!g_discard)
-		g_parts = xrealloc(NULL, nparts * sizeof *g_parts);
-	if (!g_discard && !g_total)
-		part_close(part_open(0, 1), 0);
 	for (size_t b = 0; b < g_nblocks; b++) {
-		size_t slot = b % g_slots, n = block_len(b);
-		if (atomic_load(&g_left[slot])) {
+		size_t slot = b % g_slots;
+		if (!block_full(b)) {
 			uint64_t t0 = now_ns();
 			pthread_mutex_lock(&g_mu);
-			while (atomic_load(&g_left[slot]))
+			while (!block_full(b))
 				pthread_cond_wait(&g_filled, &g_mu);
 			pthread_mutex_unlock(&g_mu);
 			g_writewait += now_ns() - t0;
 		}
 		if (!g_discard) {
-			uint8_t *p = g_buf + slot * g_block;
+			size_t part = b / per;
+			uint64_t left = g_total - (uint64_t)part * g_split, size = left < g_split ? left : g_split;
 			if (b % per == 0)
-				fd = part_open(b / per, nparts);
-			size_t pad = (ALIGN - n % ALIGN) % ALIGN;	/* last block only; part_close cuts it off */
-			memset(p + n, 0, pad);
-			write_full(fd, p, n + pad, (uint64_t)(b % per) * g_block);
+				fd = part_open(part, g_nblocks > per, size);
+			write_padded(fd, g_buf + slot * g_block, block_len(b), (uint64_t)(b % per) * g_block);
 			if (b % per == per - 1 || b + 1 == g_nblocks)
-				part_close(fd, b / per);
+				part_close(fd, part, size);
 		}
-		if (b + g_slots < g_nblocks)
-			atomic_store(&g_left[slot], block_len(b + g_slots));
-		pthread_mutex_lock(&g_mu);
-		atomic_store(&g_written, b + 1);
-		pthread_cond_broadcast(&g_freed);
-		pthread_mutex_unlock(&g_mu);
+		release(b);
 	}
+}
+
+/*
+ * Frames have any length, so they are gathered into whole blocks for writing.
+ * A part ends between frames, so each part is a valid .zst file by itself.
+ */
+static void write_frames(void)
+{
+	/* If even incompressible data fits in one part, call it OUT; else number them. */
+	const int numbered = (uint64_t)g_nblocks * g_framecap > g_split;
+	uint8_t *w;
+	if (posix_memalign((void **)&w, ALIGN, g_block))
+		die("out of memory");
+	size_t part = 0, fill = 0;
+	uint64_t off = 0;	/* in this part, of w[0] */
+	int fd = -1;
+	for (size_t b = 0; b < g_nblocks; b++) {
+		size_t slot = b % g_slots;
+		if (atomic_load(&g_frameof[slot]) != b + 1) {
+			uint64_t t0 = now_ns();
+			pthread_mutex_lock(&g_mu);
+			while (atomic_load(&g_frameof[slot]) != b + 1)
+				pthread_cond_wait(&g_packed, &g_mu);
+			pthread_mutex_unlock(&g_mu);
+			g_writewait += now_ns() - t0;
+		}
+		const uint8_t *p = g_frames + slot * g_framecap;
+		size_t n = g_framelen[slot];
+		if (g_discard) {
+			g_written_bytes += n;
+			release(b);
+			continue;
+		}
+		if (fd >= 0 && off + fill + n > g_split) {
+			write_padded(fd, w, fill, off);
+			part_close(fd, part++, off + fill);
+			fd = -1;
+		}
+		if (fd < 0) {
+			uint64_t left = g_total - (uint64_t)b * g_block;
+			fd = part_open(part, numbered, left < g_split ? left : g_split);
+			off = fill = 0;
+		}
+		while (n) {
+			size_t m = n < g_block - fill ? n : g_block - fill;
+			memcpy(w + fill, p, m);
+			p += m;
+			n -= m;
+			if ((fill += m) == g_block) {
+				write_full(fd, w, g_block, off);
+				off += g_block;
+				fill = 0;
+			}
+		}
+		release(b);
+	}
+	if (fd >= 0) {
+		write_padded(fd, w, fill, off);
+		part_close(fd, part, off + fill);
+	}
+	free(w);
+	/* It did fit in one part after all. A signal now finds a complete OUT, and leaves it. */
+	if (numbered && atomic_load(&g_nparts) == 1 && renameat2(AT_FDCWD, g_parts[0], AT_FDCWD, g_out, RENAME_NOREPLACE))
+		fprintf(stderr, "dirstream: %s keeps its number: %s\n", g_parts[0], strerror(errno));
+}
+
+static void *writer(void *arg)
+{
+	(void)arg;
+	if (!g_discard)
+		g_parts = xrealloc(NULL, (g_nblocks + 1) * sizeof *g_parts);
+	if (!g_discard && !g_total)
+		part_close(part_open(0, 0, 0), 0, 0);
+	if (g_level)
+		write_frames();
+	else
+		write_blocks();
+	return NULL;
+}
+
+static void *compress_all(void *arg)
+{
+	(void)arg;
+	run_threads(g_ncomp, compressor, NULL, 0);
 	return NULL;
 }
 
 static void copy(void)
 {
 	g_nblocks = (g_total + g_block - 1) / g_block;
-	g_slots = g_ring / g_block;
+	if (g_level)
+		g_framecap = (ZSTD_compressBound(g_block) + ALIGN - 1) / ALIGN * ALIGN;
+	g_slots = g_ring / (g_block + g_framecap);
 	if (g_slots > g_nblocks)
 		g_slots = g_nblocks ? g_nblocks : 1;
 	g_buf = mmap(NULL, g_slots * g_block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -491,10 +648,23 @@ static void copy(void)
 	g_left = xrealloc(NULL, g_slots * sizeof *g_left);
 	for (size_t i = 0; i < g_slots; i++)
 		atomic_init(&g_left[i], i < g_nblocks ? block_len(i) : 0);
-	pthread_t w;
-	if ((errno = pthread_create(&w, NULL, writer, NULL)))
+	if (g_level) {
+		g_frames = mmap(NULL, g_slots * g_framecap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (g_frames == MAP_FAILED)
+			die("ring of %zu bytes", g_slots * g_framecap);
+		madvise(g_frames, g_slots * g_framecap, MADV_HUGEPAGE);
+		g_framelen = xrealloc(NULL, g_slots * sizeof *g_framelen);
+		g_frameof = xrealloc(NULL, g_slots * sizeof *g_frameof);
+		for (size_t i = 0; i < g_slots; i++)
+			atomic_init(&g_frameof[i], 0);
+	}
+	pthread_t w, z;
+	if ((errno = pthread_create(&w, NULL, writer, NULL)) ||
+	    (g_level && (errno = pthread_create(&z, NULL, compress_all, NULL))))
 		die("pthread_create");
 	run_threads(g_readers, reader, NULL, 0);
+	if (g_level)
+		pthread_join(z, NULL);
 	pthread_join(w, NULL);
 }
 
@@ -537,15 +707,34 @@ static void write_map(const char *path)
 
 static int usage(void)
 {
-	fputs("usage: dirstream [options] DIR OUT      (OUT /dev/null: read only, write nothing)\n"
+	fputs("usage: dirstream [options] DIR OUT      (OUT /dev/null: do everything but write)\n"
+	      "  -z N      compress with zstd at level N, 1 to 19; try 1 first\n"
+	      "  -c N      compressor threads (one per physical core)\n"
 	      "  -t N      reads in flight, one thread each (32)\n"
 	      "  -b SIZE   block: what one write holds (4M)\n"
-	      "  -m SIZE   memory for the ring of blocks (128M)\n"
+	      "  -m SIZE   memory for the ring of blocks (128M; 256M with -z)\n"
 	      "  -s SIZE   split the output into files of at most SIZE (just under 4G)\n"
 	      "  -B        write through the page cache, not with O_DIRECT\n"
 	      "  -M FILE   also write a map: which bytes of which file went where\n"
 	      "SIZE takes K, M or G.\n", stderr);
 	return 2;
+}
+
+/*
+ * Physical cores, not CPUs: compressors stall on cache, which hyperthreads
+ * share. On a Ryzen 5 4500 (6 cores), zstd -3 did 546 MiB/s on 6 threads and
+ * 343 on 12: the same instructions, six times the cycles.
+ */
+static unsigned cores(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	FILE *f = fopen("/sys/devices/system/cpu/smt/active", "re");
+	if (f) {
+		if (fgetc(f) == '1')
+			n /= 2;
+		fclose(f);
+	}
+	return n < 1 ? 1 : n > 1024 ? 1024 : (unsigned)n;
 }
 
 static uint64_t size_arg(const char *s)
@@ -564,8 +753,11 @@ static uint64_t size_arg(const char *s)
 int main(int argc, char **argv)
 {
 	const char *map = NULL;
-	for (int c; (c = getopt(argc, argv, "t:b:m:s:BM:")) != -1;)
+	int compress = 0, ncomp = 0;
+	for (int c; (c = getopt(argc, argv, "z:c:t:b:m:s:BM:")) != -1;)
 		switch (c) {
+		case 'z': g_level = atoi(optarg); compress = 1; break;
+		case 'c': g_ncomp = (unsigned)atoi(optarg); ncomp = 1; break;
 		case 't': g_readers = (unsigned)atoi(optarg); break;
 		case 'b': g_block = size_arg(optarg); break;
 		case 'm': g_ring = size_arg(optarg); break;
@@ -583,8 +775,19 @@ int main(int argc, char **argv)
 		die("-t must be 1 to 1024");
 	if (g_block % ALIGN || g_block > (1u << 30))
 		die("-b must be a multiple of 4K, and at most 1G");
-	if (g_ring < 2 * g_block)
-		die("-m must hold at least two blocks");
+	if (compress && (g_level < 1 || g_level > 19))
+		die("-z must be 1 to 19");
+	if (!ncomp) {
+		g_ncomp = cores();
+	}
+	if (g_ncomp < 1 || g_ncomp > 1024 || (ncomp && !compress))
+		die(compress ? "-c must be 1 to 1024" : "-c needs -z");
+	if (!g_ring)
+		g_ring = (compress ? 256u : 128u) << 20;
+	if (g_ring < (compress ? 5 : 2) * g_block)
+		die(compress ? "-m must hold at least five blocks with -z" : "-m must hold at least two blocks");
+	if (compress && g_split < 2 * g_block)
+		die("-s must be at least two blocks with -z");
 	if (!g_split || g_split % g_block)
 		die("-s must be a multiple of the block size");
 	g_out = argv[optind + 1];
@@ -608,7 +811,7 @@ int main(int argc, char **argv)
 		if (s && statvfs(slash ? s : ".", &v))
 			die("%s", slash ? s : ".");
 		errno = 0;
-		if (s && (uint64_t)v.f_bavail * v.f_frsize < g_total)
+		if (s && !g_level && (uint64_t)v.f_bavail * v.f_frsize < g_total)	/* compressed: only trying will tell */
 			die("needs %" PRIu64 " MiB, but the destination has %" PRIu64 " MiB free",
 			    g_total >> 20, ((uint64_t)v.f_bavail * v.f_frsize) >> 20);
 		free(s);
@@ -636,14 +839,22 @@ int main(int argc, char **argv)
 	if (g_nomap)
 		printf("        %u files gave no disk address, so were read in inode order\n", atomic_load(&g_nomap));
 	if (g_discard)
-		printf("output  discarded\n");
+		printf("output  discarded");
 	else
-		printf("output  %zu file(s), %s\n", atomic_load(&g_nparts), g_direct ? "O_DIRECT" : "through the page cache");
+		printf("output  %zu file(s), %s", atomic_load(&g_nparts), g_direct ? "O_DIRECT" : "through the page cache");
+	if (g_level)
+		printf("; zstd -%d made %.1f MiB, %.2f times smaller", g_level, (double)g_written_bytes / 1048576,
+		       g_written_bytes ? (double)g_total / (double)g_written_bytes : 1);
+	putchar('\n');
 	printf("plan    %.3f s\n", plan_s);
 	printf("copy    %.3f s, of which %.3f s syncing\n", copy_s, (double)g_syncns / 1e9);
-	printf("waits   readers for a free block %.0f%%, writer for a full one %.0f%%\n",
-	       copy_s > 0 ? 100 * (double)atomic_load(&g_readwait) / 1e9 / copy_s / g_readers : 0,
-	       copy_s > 0 ? 100 * (double)g_writewait / 1e9 / copy_s : 0);
+	const double pct = copy_s > 0 ? 100 / 1e9 / copy_s : 0;
+	printf("waits   readers for a free block %.0f%%", pct * (double)atomic_load(&g_readwait) / g_readers);
+	if (g_level)
+		printf(", compressors for a full one %.0f%%, writer for a frame %.0f%%\n",
+		       pct * (double)atomic_load(&g_compwait) / g_ncomp, pct * (double)g_writewait);
+	else
+		printf(", writer for a full one %.0f%%\n", pct * (double)g_writewait);
 	printf("total   %.3f s, %.0f MiB/s\n", plan_s + copy_s, mib / (plan_s + copy_s));
 	if (atomic_load(&g_errors)) {
 		fprintf(stderr, "dirstream: %u problem(s): the stream is incomplete\n", atomic_load(&g_errors));
