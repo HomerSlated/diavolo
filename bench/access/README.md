@@ -49,6 +49,24 @@ file's hash state is opened when its first piece arrives, which saves 7.7 ms
 before you trust the numbers". The cold and warm regimes don't hash, so they still use one `pread`. `small`,
 `real` and `huge` did not change, and nor did one thread.
 
+`--ahead N` (off by default) makes `rawsort` ask the kernel to start the next N
+reads before it needs them, with `posix_fadvise(WILLNEED)`. Otherwise it waits
+for each read before asking for the next, and the device idles whenever
+readahead takes the next run for a random one. Measured 2026-12-25, cold, with
+hashing on 12 threads, from the image files (not yet through `run.sh`):
+
+| set | `--ahead 0` | `--ahead 64` |
+|---|---|---|
+| `small-aged` | 3.58 s | 2.02 s |
+| `real-aged` | 8.46 s | 5.62 s |
+| `mixed-aged` | 4.17 s | 2.93 s |
+| `tiny-aged` | 1.32 s | 0.94 s |
+
+16 gives most of that. With a warm cache there is nothing to start early, and the
+calls cost about 7 ms on `tiny-aged`. Merging reads across small gaps was tried
+instead: with readahead it gained nothing, and with reads in flight it lost a
+little, because it reads data nobody needs. A hard disk may differ on both.
+
 `e2fs` and `raw` share the transfer code. The only difference
 between them is who parses the metadata: the library, or our own code.
 
@@ -184,7 +202,7 @@ python3 bench/access/report.py                # as yourself -> results/latest/re
 Knobs (environment variables): `W` (work dir, default `/var/tmp/accbench`),
 `SCALE`, `REPS` (3), `REGIMES`, `EXT4_SETS`, `XFS_SETS`, `TRACE_SETS`,
 `REAL_SRC`, `CPU` (2), `THREADS` (1: `--threads` for `verify` and the
-`*-hash` regimes), `CPUS` (all: where runs with `THREADS` > 1 are pinned),
+`*-hash` regimes), `AHEAD` (0: `--ahead` for `rawsort`), `CPUS` (all: where runs with `THREADS` > 1 are pinned),
 `FORCE=1` (rebuild images), `METHODS` (for example
 `"vfs raw rawsort"`, to time only those). Each image records the `SCALE`
 and `REAL_SRC` it was built with, on the first line of its `.info` file. An image
@@ -228,7 +246,8 @@ so this runs as yourself: `ACCBENCH_PLAN_DUMP=x.plan c/build/accbench-gcc rawsor
     at a time, so `e2fs` versus `raw` compares parsers, not buffer sizes.
 - **Not covered:**
   - io_uring and multithreaded reading: that's the concurrency axis, not
-    access (`--threads` parallelises only the hashing);
+    access (`--threads` parallelises only the hashing). `rawsort --ahead` is the
+    one exception, and is off by default so that results stay comparable;
   - O_DIRECT: that's the cache-path axis;
   - `raw` does not handle block-mapped files, inline data or meta_bg. The
     images are made without them, and `raw` refuses rather than misreads.

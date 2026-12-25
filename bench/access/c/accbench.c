@@ -13,8 +13,9 @@
  *
  * Options: --hash (BLAKE3 of all file content, holes as zeros: equals b3sum),
  * --digest FILE (implies --hash; write "ino size digest" per file, sorted by
- * inode), --threads N (hash on N threads; default 1, inline), --header (print
- * CSV header only).
+ * inode), --threads N (hash on N threads; default 1, inline), --ahead N (rawsort
+ * only: keep the next N reads in flight; default 0, off), --header (print CSV
+ * header only).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -200,6 +201,7 @@ typedef struct {
 } job_t;
 
 static unsigned g_threads = 1;
+static unsigned g_ahead;	/* rawsort: reads started before they are needed */
 static pool *g_pool;
 static uint8_t *g_arena;
 static size_t g_arena_sz, g_fill;
@@ -1092,6 +1094,16 @@ static uint64_t piece_bytes(uint32_t bs, const piece_t *p, uint64_t *lstart)
 	return n < f->size - *lstart ? n : f->size - *lstart;	/* the file may end inside the piece */
 }
 
+/* The run starting at piece i: returns the piece after its last, and its length in blocks. */
+static size_t run_end(const piece_t *pc, size_t np, size_t i, uint32_t maxblk, uint64_t *nb)
+{
+	size_t j = i + 1;
+	*nb = pc[i].nblk;
+	while (j < np && (!g_hash || j - i < RUN_MAX) && pc[j].pblk == pc[i].pblk + *nb && *nb + pc[j].nblk <= maxblk)
+		*nb += pc[j++].nblk;
+	return j;
+}
+
 static void m_rawsort(const char *dev)
 {
 	uint32_t bs;
@@ -1157,14 +1169,26 @@ static void m_rawsort(const char *dev)
 	 * the gaps between runs are one block, skipping that tail made cold
 	 * reads 2.7x slower: 31,000 device requests of 14 KiB instead of
 	 * 4,400 of 144 KiB.
+	 *
+	 * --ahead N asks the kernel to start the next N runs before they are
+	 * needed. Readahead alone leaves the device idle between runs it takes
+	 * for random; with several requests in flight that wait is overlapped.
 	 */
 	static struct iovec iov[2 * RUN_MAX];
+	size_t next = 0, ahead = 0;	/* first piece not yet asked for; runs asked for, not yet read */
 	for (size_t i = 0; i < np;) {
-		uint64_t start = pc[i].pblk, nb = pc[i].nblk, lstart;
-		size_t j = i + 1;
-		while (j < np && (!g_hash || j - i < RUN_MAX) && pc[j].pblk == start + nb && nb + pc[j].nblk <= maxblk)
-			nb += pc[j++].nblk;
+		uint64_t start = pc[i].pblk, nb, lstart;
+		size_t j = run_end(pc, np, i, maxblk, &nb);
 		uint64_t t0 = now_ns();
+		if (g_ahead) {
+			for (; ahead <= g_ahead && next < np; ahead++) {	/* this run and the next N */
+				uint64_t anb, astart = pc[next].pblk;
+				next = run_end(pc, np, next, maxblk, &anb);
+				if ((errno = posix_fadvise(fd, (off_t)(astart * bs), (off_t)(anb * bs), POSIX_FADV_WILLNEED)))
+					die("fadvise at %" PRIu64, astart * bs);
+			}
+			ahead--;
+		}
 		if (g_hash) {
 			size_t want = 0, o = 0;
 			int cnt = 0;
@@ -1232,6 +1256,14 @@ int main(int argc, char **argv)
 				method = NULL;
 				break;
 			}
+		} else if (!strcmp(argv[i], "--ahead") && i + 1 < argc) {
+			char *end;
+			unsigned long n = strtoul(argv[++i], &end, 10);
+			if (end == argv[i] || *end || n > 1024) {
+				method = NULL;
+				break;
+			}
+			g_ahead = (unsigned)n;
 		} else if (!strcmp(argv[i], "--digest") && i + 1 < argc) {
 			digest = argv[++i];
 			g_hash = 1;
@@ -1244,9 +1276,9 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
-	if (!method || !target) {
+	if (!method || !target || (g_ahead && strcmp(method, "rawsort"))) {
 		fprintf(stderr, "usage: accbench {vfs|handle|bulkstat|e2fs|raw|rawsort} TARGET [--hash] [--digest FILE]\n"
-				"                [--threads N]\n"
+				"                [--threads N] [--ahead N (rawsort only)]\n"
 				"       accbench --header\n");
 		return 2;
 	}

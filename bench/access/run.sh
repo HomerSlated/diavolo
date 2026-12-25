@@ -12,7 +12,7 @@
 # (strace -c). Afterwards, as yourself: python3 bench/access/report.py
 #
 # Knobs (environment): W SCALE REPS REGIMES EXT4_SETS XFS_SETS TRACE_SETS
-# REAL_SRC CPU THREADS CPUS FORCE METHODS. Defaults below; see README.md.
+# REAL_SRC CPU THREADS AHEAD CPUS FORCE METHODS. Defaults below; see README.md.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -26,6 +26,7 @@ TRACE_SETS=${TRACE_SETS-"small-aged-random mixed-aged-random"}
 REAL_SRC=${REAL_SRC:-/usr/share}
 CPU=${CPU:-2}
 THREADS=${THREADS:-1}                       # --threads for hashing runs (verify and *-hash)
+AHEAD=${AHEAD:-0}                           # --ahead for rawsort, every regime
 CPUS=${CPUS:-0-$(($(nproc) - 1))}           # where THREADS > 1 runs are pinned
 FORCE=${FORCE:-0}
 METHODS=${METHODS:-}
@@ -43,6 +44,7 @@ methods_for() {
 	for m in $all; do case " $METHODS " in *" $m "*) printf '%s ' "$m" ;; esac; done; echo
 }
 target_for() { case $1 in e2fs|raw|rawsort) echo "$LOOP" ;; *) echo "$MNT" ;; esac; }
+ahead_for() { if [ "$1" = rawsort ] && [ "$AHEAD" -gt 0 ]; then echo "--ahead $AHEAD"; fi; }
 # The CPUs a run is pinned to: one for single-threaded runs, CPUS for the pool's.
 pin_for() { if [ "$THREADS" -gt 1 ] && [ -n "$1" ]; then echo "$CPUS"; else echo "$CPU"; fi; }
 # Stamps written by verify carry the hash scheme, so a stamp from before the
@@ -149,7 +151,7 @@ verify_one() {
 	for m in $(methods_for "$fs"); do
 		for b in $IMPLS; do
 			d=$W/dig/$fs-$set.$(impl_name "$b").$m
-			if ! "$b" "$m" "$(target_for "$m")" --digest "$d" --threads "$THREADS" > /dev/null; then
+			if ! "$b" "$m" "$(target_for "$m")" --digest "$d" --threads "$THREADS" $(ahead_for "$m") > /dev/null; then
 				echo "    FAIL: $(impl_name "$b") $m exited non-zero"; ok=0; continue
 			fi
 			files=$(head -1 "$d" | sed 's/.*files=\([0-9]*\).*/\1/')
@@ -162,7 +164,7 @@ verify_one() {
 	done
 	detach
 	if [ $ok = 1 ]; then
-		echo "$(head -1 "$ref") $HASH_TAG threads=$THREADS" > "$img.verified"
+		echo "$(head -1 "$ref") $HASH_TAG threads=$THREADS ahead=$AHEAD" > "$img.verified"
 		log "verified $fs $set: $(cat "$img.verified")"
 	else
 		rm -f "$img.verified"
@@ -195,10 +197,10 @@ bench_run() {  # fs set regime rep impl method
 	set -- "$@" "$(dev_stat)"
 	if [ $perf_ok = 1 ]; then
 		line=$(taskset -c "$pin" perf stat -x, -o "$W/perf.tmp" \
-			-e cycles:u,instructions:u,cycles:k,instructions:k -- "$b" "$m" "$(target_for "$m")" $hash)
+			-e cycles:u,instructions:u,cycles:k,instructions:k -- "$b" "$m" "$(target_for "$m")" $hash $(ahead_for "$m"))
 		pc=$(awk -F, '/cycles:u/{a=$1} /instructions:u/{b=$1} /cycles:k/{c=$1} /instructions:k/{d=$1} END{print a","b","c","d}' "$W/perf.tmp")
 	else
-		line=$(taskset -c "$pin" "$b" "$m" "$(target_for "$m")" $hash)
+		line=$(taskset -c "$pin" "$b" "$m" "$(target_for "$m")" $hash $(ahead_for "$m"))
 		pc=",,,"
 	fi
 	after=$(dev_stat)
@@ -260,7 +262,7 @@ write_env() {
 		echo "repo: $(repo_id)"
 		echo "images on: $(df -h "$W/img" | tail -1)"
 		echo "backing device rotational: $(lsblk -no ROTA "$(df --output=source "$W/img" | tail -1)" 2>/dev/null | head -1)"
-		echo "scale=$SCALE reps=$REPS regimes=$REGIMES methods=${METHODS:-all} threads=$THREADS"
+		echo "scale=$SCALE reps=$REPS regimes=$REGIMES methods=${METHODS:-all} threads=$THREADS ahead=$AHEAD"
 		echo "content hash: BLAKE3 per file (digests equal b3sum), $HASH_TAG"
 		echo "perf counters: $([ $perf_ok = 1 ] && echo yes || echo no)"
 		echo "loop devices: direct I/O required and checked on every read-only attach"
