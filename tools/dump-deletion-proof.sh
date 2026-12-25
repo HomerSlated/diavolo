@@ -14,8 +14,8 @@
 set -eu
 
 W=${W:-/var/tmp/dump-deletion-proof}
-DUMP=/usr/local/sbin/dump
-RESTORE=/usr/local/sbin/restore
+DUMP=${DUMP:-$(command -v dump)}
+RESTORE=${RESTORE:-$(command -v restore)}
 TRACE=trace=unlink,unlinkat,rmdir,rename,renameat,renameat2
 
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 1; }

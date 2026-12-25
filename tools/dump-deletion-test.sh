@@ -8,8 +8,8 @@
 set -e
 
 W=${W:-/var/tmp/dump-deletion-test}
-DUMP=/usr/local/sbin/dump
-RESTORE=/usr/local/sbin/restore
+DUMP=${DUMP:-$(command -v dump)}
+RESTORE=${RESTORE:-$(command -v restore)}
 
 cleanup() {
 	umount "$W/src" 2>/dev/null || true
