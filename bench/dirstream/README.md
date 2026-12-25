@@ -1,13 +1,15 @@
 # dirstream
 
-Reads every file in one directory and writes the contents as one raw stream. It
-is a test bed for Diavolo's capture path: the smallest thing that reads, buffers
+Reads every file in one directory and writes the contents as one raw stream, or
+with `-i` as an archive that `unstream` can list, check and restore. It is a test bed for Diavolo's capture path: the smallest thing that reads, buffers
 and writes, to be extended one design idea at a time.
 
 ```sh
 make                                  # needs gcc and libzstd-devel
 build/dirstream DIR OUT               # OUT must not exist
 build/dirstream -z 1 DIR OUT          # compressed; read it back with: cat OUT* | zstd -dc
+build/dirstream -i -z 3 DIR OUT       # an archive
+build/unstream OUT NEWDIR [NAME...]   # restore it, or only those files; -T checks, -l lists
 build/dirstream -H SUMS DIR OUT       # and hash every file; check with: cd DIR && b3sum -c SUMS
 build/dirstream DIR /dev/null         # all but the writing: the ceiling for the source
 make test                             # also needs clang (ThreadSanitizer), python3, b3sum, zstd
@@ -15,7 +17,7 @@ make test                             # also needs clang (ThreadSanitizer), pyth
 
 - Not recursive. Only regular files are read. Symlinks, subdirectories and
   other entries are counted and skipped.
-- The stream has no header, names or index. `-M FILE` writes a separate map of
+- Without `-i` the stream has no header, names or index. `-M FILE` writes a separate map of
   which bytes came from where, which is how the tests check the contents.
 - Files are not in name order in the stream, and a fragmented file's pieces need
   not be together: the order is the order on disk.
@@ -69,6 +71,34 @@ The `waits` line shows which side is the bottleneck. Readers waiting for a free
 block means the output is slower; the writer waiting for a full one means the
 input is.
 
+## The archive
+
+`archive.h` defines it. With `-i` an index follows the last block, and a trailer
+of 96 bytes follows that, both sealed with BLAKE3. A reader finds the trailer from
+the size of the last part, the index from the trailer, and any file from the index.
+**This is a test format:** nothing promises that a later version can read it.
+
+- The index holds each file's name, size, time, mode, owner, digest and pieces.
+  Not kept: symlinks, subdirectories, extended attributes, ACLs, and which files
+  were hard links to each other. How many entries were skipped is recorded.
+- What follows from something else is not stored (offsets, above all), so two
+  fields cannot disagree.
+- A file that could not be read is listed and marked, so that a file missing from
+  the index never means "we could not read it".
+- With `-z` the index is in a zstd skippable frame, so `cat OUT* | zstd -dc` still
+  gives the bare stream.
+
+`unstream` reads only the blocks it needs, checks every digest, and removes a file
+that fails and says so. It does not trust the archive: every number in the index is
+checked before use. The digests show damage, not forgery, since anyone can make new
+ones. It leaves holes where a whole piece is zeros. As root it restores owners;
+otherwise it drops set-id bits on files that belonged to someone else.
+
+The index takes 72 bytes a file, plus its name, plus 12 for each piece and each
+block. For 100,000 tiny files that is 8.7 MiB, 11% of the archive at `-z 3`; for
+octree, 0.6 MiB of 394. It is not compressed, so that it can be searched where it
+lies.
+
 ## Measured
 
 2026-12-25, SATA SSD (870 EVO), kernel 7.4. File data dropped from the cache
@@ -93,6 +123,7 @@ Fully cold (`drop_caches`), assets, one run each:
 | Aladdin, `-z 1` (1.70x) | 20.69 s | 216 MiB/s | 87% |
 | Aladdin, `-z 3` (1.83x) | 19.38 s | 230 MiB/s | 85% |
 | Aladdin, `-z 3 -H` | 19.37 s | 230 MiB/s | 85% |
+| Aladdin, `-z 3 -i` | 19.32 s | 231 MiB/s | 86% |
 
 127 MiB/s is Aladdin's own limit: reading the same files back from the same
 place on the disk gave 131-135 MB/s, against 133 MB/s written. With `-z` the disk
@@ -120,6 +151,17 @@ Hashing (`-H`), output discarded, warm metadata:
 | assets | 8.41 s | 8.41 s | 8.43 s |
 | octree | 2.20 s | 2.20 s | 2.30 s |
 | tiny (100,000 files) | 1.15 s | 1.18 s | 1.18 s |
+
+The index (`-i -z 3` against `-H -z 3`, medians of 2 or 3): assets 8.46 s and
+8.47 s, octree 2.27 s and 2.28 s, tiny 1.20 s and 1.19 s.
+
+Reading that archive (assets, 2,440 MiB) back from Aladdin, fully cold, 4 threads,
+one run each: `-T` 19.03 s, which is 128 MiB/s off the disk, its limit. Restoring to
+the SSD 35.61 s: 19.37 s reading, then 16.23 s waiting for `syncfs`, because the
+kernel had put off much of the writing until then.
+
+Restoring, with archive and output both in RAM: octree 0.61 s, 100,000 tiny files
+0.29 s. One file out of those 100,000: 0.021 s, reading 1 block of 49.
 
 **Do not compare write speeds on this SSD.** Plain 4 MiB O_DIRECT writes, with
 nothing else running, varied from 147 to 350 MB/s depending on how much had
