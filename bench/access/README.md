@@ -52,17 +52,18 @@ before you trust the numbers". The cold and warm regimes don't hash, so they sti
 `--ahead N` (off by default) makes `rawsort` ask the kernel to start the next N
 reads before it needs them, with `posix_fadvise(WILLNEED)`. Otherwise it waits
 for each read before asking for the next, and the device idles whenever
-readahead takes the next run for a random one. Measured 2026-12-25, cold, with
-hashing on 12 threads, from the image files (not yet through `run.sh`):
+readahead takes the next run for a random one. Measured 2026-12-25 at e344c52,
+`cold-hash`, 12 threads, gcc, medians of 3 (runs `20261225-161943` and
+`-162109`):
 
 | set | `--ahead 0` | `--ahead 64` |
 |---|---|---|
-| `small-aged` | 3.58 s | 2.02 s |
-| `real-aged` | 8.46 s | 5.62 s |
-| `mixed-aged` | 4.17 s | 2.93 s |
-| `tiny-aged` | 1.32 s | 0.94 s |
+| `small-aged` | 3.64 s | 2.01 s |
+| `real-aged` | 8.44 s | 5.63 s |
+| `tiny-aged` | 1.36 s | 0.92 s |
 
-16 gives most of that. With a warm cache there is nothing to start early, and the
+The rest was measured on the image files, outside `run.sh`. `mixed-aged` went
+from 4.17 s to 2.93 s, and a depth of 16 gave most of the gain on every set. With a warm cache there is nothing to start early, and the
 calls cost about 7 ms on `tiny-aged`. Merging reads across small gaps was tried
 instead: with readahead it gained nothing, and with reads in flight it lost a
 little, because it reads data nobody needs. A hard disk may differ on both.
